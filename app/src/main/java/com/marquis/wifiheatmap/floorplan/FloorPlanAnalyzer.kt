@@ -87,7 +87,17 @@ object FloorPlanAnalyzer {
         // 4) interior: seal openings, flood-fill outside from the border
         val rSeal = max(1, (dMax / 2).toInt())
         val exterior = exteriorMask(wall, w, h, rSeal)
-        val interior = BooleanArray(w * h) { !exterior[it] && !wall[it] }
+        var interior = BooleanArray(w * h) { !exterior[it] && !wall[it] }
+        if (interior.count { it } < w * h * 0.12) {
+            // envelope not closed (photo, tinted walls, screenshot…): fall back to the walls' bounding box
+            var x0 = w; var y0 = h; var x1 = -1; var y1 = -1
+            for (i in wall.indices) if (wall[i]) {
+                val x = i % w; val y = i / w
+                if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y
+            }
+            if (x1 - x0 < w / 4 || y1 - y0 < h / 4) { x0 = 0; y0 = 0; x1 = w - 1; y1 = h - 1 }
+            interior = BooleanArray(w * h) { i -> !wall[i] && i % w in x0..x1 && i / w in y0..y1 }
+        }
 
         val geom = PlanGeometry(w, h, wall, interior, t)
 
