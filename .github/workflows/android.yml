@@ -26,12 +26,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build release APK
+      - name: Unit tests + release APK
         id: build
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log
+          ./gradlew testReleaseUnitTest assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"
           grep -E '^e: ' build.log | head -40 | while read -r line; do echo "::error::$line"; done
