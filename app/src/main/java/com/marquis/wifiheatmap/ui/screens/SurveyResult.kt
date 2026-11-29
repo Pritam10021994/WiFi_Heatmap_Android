@@ -103,7 +103,7 @@ fun SurveyScreen(vm: AppViewModel, onBack: () -> Unit, onEditPlan: () -> Unit, o
             }
         },
     ) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad)) {
+        Column(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
             LinearProgressIndicator(
                 progress = { if (total == 0) 0f else done / total.toFloat() },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(6.dp).clip(RoundedCornerShape(3.dp)),

@@ -4,6 +4,7 @@ package com.marquis.wifiheatmap.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -289,7 +290,10 @@ fun LiveWifiCard(w: WifiSnapshot) {
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+                ) {
                     SignalBars(w.signalLevel, rssiColor(w.rssi.toDouble()))
                     Spacer(Modifier.width(4.dp))
                     Chip(WifiMath.bandLabel(w.frequencyMhz), Color.White)

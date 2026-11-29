@@ -254,7 +254,7 @@ fun PlanScreen(vm: AppViewModel, onBack: () -> Unit, onStart: () -> Unit) {
             return@Scaffold
         }
 
-        Column(Modifier.fillMaxSize().padding(pad)) {
+        Column(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                 SegmentedButton(selected = mode == 0, onClick = { mode = 0 }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("① Place ONT") }
                 SegmentedButton(
@@ -282,7 +282,10 @@ fun PlanScreen(vm: AppViewModel, onBack: () -> Unit, onStart: () -> Unit) {
                     onTap = { p ->
                         if (mode == 0) vm.placeOnt(p) else { vm.addPoint(p); selected = null }
                     },
-                    onPointTap = { idx -> if (mode == 1) selected = if (selected == idx) null else idx },
+                    onPointTap = { idx ->
+                        if (mode == 1) selected = if (selected == idx) null else idx
+                        else s.points.firstOrNull { it.index == idx }?.let { vm.placeOnt(it.pos) }
+                    },
                     onDragPoint = { idx, p -> vm.movePoint(idx, p) },
                     onDragEnd = { vm.commitMove() },
                 )
