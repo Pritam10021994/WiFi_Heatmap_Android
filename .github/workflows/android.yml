@@ -1,0 +1,83 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ '**.md', 'apps-script/**', 'docs/**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK
+        id: build
+        run: |
+          chmod +x gradlew
+          set +e
+          ./gradlew assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          grep -E '^e: ' build.log | head -40 | while read -r line; do echo "::error::$line"; done
+          exit $status
+
+      - name: Publish build report to ci-logs branch
+        if: always()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/report && cd /tmp/report
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo "result: ${{ steps.build.outcome }}"
+            echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "----- errors -----"
+            grep -E '^e: |^w: .*(deprecat)?|What went wrong|error:|FAILURE|Exception' "$GITHUB_WORKSPACE/build.log" | grep -v '^w: ' | head -150 || true
+            echo "----- tail -----"
+            tail -80 "$GITHUB_WORKSPACE/build.log" || true
+          } > report.txt
+          git init -q -b ci-logs
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add report.txt
+          git commit -qm "CI report ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
+
+      - name: Rename APK
+        if: steps.build.outcome == 'success'
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/ONT-WiFi-Heatmap.apk
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outcome == 'success'
+        with:
+          name: ONT-WiFi-Heatmap-apk
+          path: out/ONT-WiFi-Heatmap.apk
+
+      - name: Publish "latest" release with APK
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --cleanup-tag -y || true
+          gh release create latest out/ONT-WiFi-Heatmap.apk \
+            --title "ONT WiFi Heatmap – latest build" \
+            --notes "Auto-built from ${GITHUB_SHA::7}. Install ONT-WiFi-Heatmap.apk on any Android 10+ device." \
+            --target "${GITHUB_SHA}"
