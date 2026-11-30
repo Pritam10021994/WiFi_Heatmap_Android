@@ -38,6 +38,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.marquis.wifiheatmap.data.TestSession
 import com.marquis.wifiheatmap.ui.HeatmapTheme
+import com.marquis.wifiheatmap.ui.screens.CdScreen
 import com.marquis.wifiheatmap.ui.screens.HomeScreen
 import com.marquis.wifiheatmap.ui.screens.LoginScreen
 import com.marquis.wifiheatmap.ui.screens.OntDetailsScreen
@@ -56,6 +57,7 @@ object Routes {
     const val RESULT = "result"
     const val RADIO = "radio"
     const val SETTINGS = "settings"
+    const val CD = "cd"
 }
 
 class MainActivity : ComponentActivity() {
@@ -64,6 +66,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // starts the Test Case 3 runtime (resumes slave mode if it was on)
+        com.marquis.wifiheatmap.cd.TestRuntime.get(this)
         setContent {
             HeatmapTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -81,6 +85,7 @@ private fun PermissionGate() {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
         add(Manifest.permission.ACCESS_COARSE_LOCATION)
         add(Manifest.permission.READ_PHONE_STATE)
+        if (Build.VERSION.SDK_INT <= 29) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
     }.toTypedArray()
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
@@ -103,6 +108,10 @@ private fun AppRoot(vm: AppViewModel) {
     val snack = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) { vm.messages.collect { snack.showSnackbar(it) } }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        com.marquis.wifiheatmap.cd.TestRuntime.get(ctx).slave.identify.collect { vm.toast("📣 Master is identifying this phone") }
+    }
 
     Box(Modifier.fillMaxSize()) {
         NavHost(nav, startDestination = start) {
@@ -117,6 +126,7 @@ private fun AppRoot(vm: AppViewModel) {
                     onNewSurvey = { vm.newSession(); nav.navigate(Routes.ONT) },
                     onOpen = { id -> vm.open(id) { s -> nav.navigate(resumeRoute(s)) } },
                     onRadio = { nav.navigate(Routes.RADIO) },
+                    onConnDisc = { nav.navigate(Routes.CD) },
                     onSettings = { nav.navigate(Routes.SETTINGS) },
                     onLogout = {
                         vm.logout()
@@ -145,6 +155,7 @@ private fun AppRoot(vm: AppViewModel) {
             }
             composable(Routes.RADIO) { RadioScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.SETTINGS) { SettingsScreen(vm, onBack = { nav.popBackStack() }) }
+            composable(Routes.CD) { CdScreen(vm, onBack = { nav.popBackStack() }) }
         }
 
         SnackbarHost(

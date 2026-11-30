@@ -73,6 +73,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.marquis.wifiheatmap.AppViewModel
 import com.marquis.wifiheatmap.data.SessionStatus
+import com.marquis.wifiheatmap.heatmap.HeatMetric
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import com.marquis.wifiheatmap.radio.WifiMath
 import com.marquis.wifiheatmap.ui.Brand
 import com.marquis.wifiheatmap.ui.Chip
@@ -130,7 +134,8 @@ fun SurveyScreen(vm: AppViewModel, onBack: () -> Unit, onEditPlan: () -> Unit, o
                         }
                     } else {
                         CapturePanel(vm, active.index, active.captured, active.avgRssi, active.minRssi, active.maxRssi, cap.running,
-                            cap.elapsed, cap.total, cap.liveRssi, live.rssi, live.connected, live.ssid, live.channel, active.roamed)
+                            cap.elapsed, cap.total, cap.liveRssi, live.rssi, live.connected, live.ssid, live.channel, active.roamed,
+                            cap.tputPhase, cap.liveMbps, active.dlMbps, active.ulMbps, active.tputError)
                     }
                     Spacer(Modifier.height(12.dp))
                     Button(
@@ -165,11 +170,13 @@ private fun CapturePanel(
     vm: AppViewModel, index: Int, captured: Boolean, avg: Double, min: Int, max: Int,
     running: Boolean, elapsed: Int, total: Int, samples: List<Int>,
     liveRssi: Int, connected: Boolean, ssid: String, channel: Int, roamed: Boolean,
+    tputPhase: String, liveMbps: Double, dl: Double?, ul: Double?, tputError: String,
 ) {
+    val inTput = running && tputPhase.isNotBlank()
     Row(verticalAlignment = Alignment.CenterVertically) {
         // circular countdown
         Box(Modifier.size(92.dp), contentAlignment = Alignment.Center) {
-            val prog = if (running) elapsed / total.toFloat() else if (captured) 1f else 0f
+            val prog = if (running && !inTput) elapsed / total.toFloat() else if (captured || inTput) 1f else 0f
             val ringColor = if (captured && !running) rssiColor(avg) else Brand.Cyan
             Canvas(Modifier.fillMaxSize()) {
                 drawArc(Brand.Outline, -90f, 360f, false, style = Stroke(8.dp.toPx(), cap = StrokeCap.Round))
@@ -181,9 +188,14 @@ private fun CapturePanel(
                 else -> liveRssi
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (connected || captured) "$shown" else "--", fontSize = 26.sp, fontWeight = FontWeight.Black,
-                    color = if (connected || captured) rssiColor(shown.toDouble()) else Brand.Muted)
-                Text(if (running) "${total - elapsed}s" else "dBm", fontSize = 11.sp, color = Brand.Muted)
+                if (inTput) {
+                    Text("%.0f".format(Locale.US, liveMbps), fontSize = 24.sp, fontWeight = FontWeight.Black, color = Brand.Cyan)
+                    Text("Mbps", fontSize = 11.sp, color = Brand.Muted)
+                } else {
+                    Text(if (connected || captured) "$shown" else "--", fontSize = 26.sp, fontWeight = FontWeight.Black,
+                        color = if (connected || captured) rssiColor(shown.toDouble()) else Brand.Muted)
+                    Text(if (running) "${total - elapsed}s" else "dBm", fontSize = 11.sp, color = Brand.Muted)
+                }
             }
         }
         Spacer(Modifier.width(14.dp))
@@ -195,16 +207,27 @@ private fun CapturePanel(
             )
             Spacer(Modifier.height(4.dp))
             when {
+                inTput -> Text("Throughput test: $tputPhase…", color = Brand.Cyan, fontSize = 13.sp)
                 running -> Text("Hold still… sampling RSSI ${elapsed}/${total}s", color = Brand.Cyan, fontSize = 13.sp)
-                captured -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Chip("avg ${"%.1f".format(Locale.US, avg)}", rssiColor(avg))
-                    Chip("min $min", Brand.Muted)
-                    Chip("max $max", Brand.Muted)
+                captured -> Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("avg ${"%.1f".format(Locale.US, avg)}", rssiColor(avg))
+                        Chip("min $min", Brand.Muted)
+                        Chip("max $max", Brand.Muted)
+                    }
+                    if (dl != null || ul != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            dl?.let { Chip("↓ ${"%.0f".format(Locale.US, it)} Mbps", Brand.Cyan) }
+                            ul?.let { Chip("↑ ${"%.0f".format(Locale.US, it)} Mbps", Brand.Green) }
+                        }
+                    }
+                    if (tputError.isNotBlank()) Text("Throughput: $tputError", color = Brand.Amber, fontSize = 11.sp, maxLines = 2)
                 }
                 else -> Text("Walk to the marked point and press Capture.", color = Brand.Muted, fontSize = 13.sp)
             }
             if (roamed && captured) Text("⚠ captured on a different BSSID (mesh/extender?)", color = Brand.Amber, fontSize = 11.sp)
-            if (samples.size > 1) Sparkline(samples, Modifier.fillMaxWidth().height(26.dp).padding(top = 6.dp))
+            if (samples.size > 1 && !inTput) Sparkline(samples, Modifier.fillMaxWidth().height(26.dp).padding(top = 6.dp))
         }
     }
     Spacer(Modifier.height(12.dp))
@@ -216,7 +239,10 @@ private fun CapturePanel(
         FilledTonalButton(
             onClick = { vm.capture() }, enabled = connected,
             modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp),
-        ) { Text(if (captured) "Re-capture point #$index" else "Capture point #$index (${total}s)", fontWeight = FontWeight.SemiBold) }
+        ) {
+            val extra = if (vm.settings.tputMode != "OFF") " + throughput" else ""
+            Text(if (captured) "Re-capture point #$index$extra" else "Capture #$index (${total}s RSSI$extra)", fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 
@@ -238,9 +264,14 @@ private fun Sparkline(values: List<Int>, modifier: Modifier) {
 @Composable
 fun ResultScreen(vm: AppViewModel, onBack: () -> Unit, onHome: () -> Unit, onEditSurvey: () -> Unit) {
     val session by vm.current.collectAsStateWithLifecycle()
-    val heat by vm.heatmap.collectAsStateWithLifecycle()
+    val heatRssi by vm.heatmap.collectAsStateWithLifecycle()
+    val tputMaps by vm.tputMaps.collectAsStateWithLifecycle()
     val syncing by vm.syncing.collectAsStateWithLifecycle()
     val s = session ?: return
+    var metric by remember { mutableStateOf(HeatMetric.RSSI) }
+    val available = listOf(HeatMetric.RSSI) + tputMaps.keys.sortedBy { it.ordinal }
+    if (metric !in available) metric = HeatMetric.RSSI
+    val heat = if (metric == HeatMetric.RSSI) heatRssi else tputMaps[metric]
     var autoScale by remember { mutableStateOf(vm.settings.autoScale) }
     var walkPath by remember { mutableStateOf(vm.settings.showWalkPath) }
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -256,6 +287,16 @@ fun ResultScreen(vm: AppViewModel, onBack: () -> Unit, onHome: () -> Unit, onEdi
         },
     ) { pad ->
         LazyColumn(Modifier.fillMaxSize().padding(pad), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (available.size > 1) item {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    available.forEachIndexed { i, m ->
+                        SegmentedButton(
+                            selected = metric == m, onClick = { metric = m },
+                            shape = SegmentedButtonDefaults.itemShape(i, available.size),
+                        ) { Text(when (m) { HeatMetric.RSSI -> "RSSI"; HeatMetric.DOWNLOAD -> "↓ Download"; HeatMetric.UPLOAD -> "↑ Upload" }) }
+                    }
+                }
+            }
             item {
                 Box(
                     Modifier.fillMaxWidth().height(380.dp).padding(horizontal = 12.dp).clip(RoundedCornerShape(18.dp))
@@ -287,13 +328,22 @@ fun ResultScreen(vm: AppViewModel, onBack: () -> Unit, onHome: () -> Unit, onEdi
                     val avg = s.captured.map { it.avgRssi }.average()
                     StatTile("Avg RSSI", if (s.captured.isEmpty()) "—" else "%.1f".format(Locale.US, avg), rssiColor(avg), Modifier.weight(1f))
                 }
+                if (s.hasThroughput) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatTile("Avg ↓ Mbps", s.avgDl?.let { "%.0f".format(Locale.US, it) } ?: "—", Brand.Cyan, Modifier.weight(1f))
+                        StatTile("Avg ↑ Mbps", s.avgUl?.let { "%.0f".format(Locale.US, it) } ?: "—", Brand.Green, Modifier.weight(1f))
+                        StatTile("Min ↓ Mbps", s.points.mapNotNull { it.dlMbps }.minOrNull()?.let { "%.0f".format(Locale.US, it) } ?: "—",
+                            Brand.Amber, Modifier.weight(1f))
+                    }
+                }
             }
             item {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     Text("Download", color = Brand.Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { vm.exportJpg() }, modifier = Modifier.weight(1f)) {
+                        FilledTonalButton(onClick = { vm.exportJpg(metric) }, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Rounded.Image, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("JPG")
                         }
                         FilledTonalButton(onClick = { vm.exportCsv() }, modifier = Modifier.weight(1f)) {
@@ -336,7 +386,7 @@ fun ResultScreen(vm: AppViewModel, onBack: () -> Unit, onHome: () -> Unit, onEdi
             item {
                 Text("Point-by-point readings", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    listOf("#" to 0.6f, "Avg" to 1f, "Min" to 0.8f, "Max" to 0.8f, "SD" to 0.7f, "Quality" to 1.4f).forEach { (t, w) ->
+                    listOf("#" to 0.6f, "Avg" to 1f, "Min" to 0.8f, "Max" to 0.8f, "SD" to 0.7f, "↓" to 0.9f, "↑" to 0.9f).forEach { (t, w) ->
                         Text(t, Modifier.weight(w), color = Brand.Muted, fontSize = 12.sp)
                     }
                 }
@@ -350,9 +400,10 @@ fun ResultScreen(vm: AppViewModel, onBack: () -> Unit, onHome: () -> Unit, onEdi
                         Text("${p.minRssi}", Modifier.weight(0.8f), fontSize = 13.sp)
                         Text("${p.maxRssi}", Modifier.weight(0.8f), fontSize = 13.sp)
                         Text("${p.stdDev}", Modifier.weight(0.7f), fontSize = 13.sp)
-                        Text(WifiMath.quality(p.avgRssi), Modifier.weight(1.4f), fontSize = 13.sp, color = Brand.Muted)
+                        Text(p.dlMbps?.let { "%.0f".format(Locale.US, it) } ?: "—", Modifier.weight(0.9f), fontSize = 13.sp, color = Brand.Cyan)
+                        Text(p.ulMbps?.let { "%.0f".format(Locale.US, it) } ?: "—", Modifier.weight(0.9f), fontSize = 13.sp, color = Brand.Green)
                     } else {
-                        Text("not captured", Modifier.weight(4.7f), color = Brand.Muted, fontSize = 13.sp)
+                        Text("not captured", Modifier.weight(5.1f), color = Brand.Muted, fontSize = 13.sp)
                     }
                 }
             }

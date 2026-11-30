@@ -7,6 +7,8 @@ import com.marquis.wifiheatmap.data.TestSession
 import com.marquis.wifiheatmap.data.UserAccount
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifiheatmap.radio.WifiMath
+import com.marquis.wifitest.protocol.CdExport
+import com.marquis.wifitest.protocol.CdRun
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -72,7 +74,13 @@ class SyncClient(private val url: String, private val apiKey: String) {
         }
     }
 
-    suspend fun syncSession(s: TestSession, heatmap: Bitmap?, floorPlan: Bitmap?): SyncResult = runCatching {
+    suspend fun syncSession(
+        s: TestSession,
+        heatmap: Bitmap?,
+        floorPlan: Bitmap?,
+        heatmapDl: Bitmap? = null,
+        heatmapUl: Bitmap? = null,
+    ): SyncResult = runCatching {
         val cap = s.captured
         val avg = if (cap.isEmpty()) 0.0 else cap.map { it.avgRssi }.average()
         val body = buildJsonObject {
@@ -108,6 +116,9 @@ class SyncClient(private val url: String, private val apiKey: String) {
                 put("coverageFair", s.stats?.coverageFairPct ?: 0.0)
                 put("pathLossN", s.stats?.pathLossExponent ?: 0.0)
                 put("wallLossDb", s.stats?.wallLossDb ?: 0.0)
+                put("avgDlMbps", s.avgDl?.let { Math.round(it * 10) / 10.0 })
+                put("avgUlMbps", s.avgUl?.let { Math.round(it * 10) / 10.0 })
+                put("tputServer", s.points.firstOrNull { it.tputServer.isNotBlank() }?.tputServer ?: "")
             })
             put("readings", buildJsonArray {
                 for (p in s.points.sortedBy { it.index }.filter { it.captured }) add(buildJsonObject {
@@ -123,15 +134,27 @@ class SyncClient(private val url: String, private val apiKey: String) {
                     put("cellRat", p.cell?.rat ?: ""); put("cellPci", p.cell?.pci?.toString() ?: "")
                     put("cellRsrp", p.cell?.rsrp?.toString() ?: ""); put("cellRsrq", p.cell?.rsrq?.toString() ?: "")
                     put("cellSinr", p.cell?.sinr?.toString() ?: "")
+                    put("dlMbps", p.dlMbps)
+                    put("ulMbps", p.ulMbps)
+                    put("tputError", p.tputError)
                 })
             })
             heatmap?.let { put("heatmapJpeg", b64(it, 90)) }
+            heatmapDl?.let { put("heatmapDlJpeg", b64(it, 88)) }
+            heatmapUl?.let { put("heatmapUlJpeg", b64(it, 88)) }
             floorPlan?.let { put("floorPlanJpeg", b64(it, 85)) }
             put("rawJson", AppJson.encodeToString(s))
         }
         val r = post(body)
         if (r.str("ok") != "true") error(r.str("message").ifBlank { "Sync rejected" })
         SyncResult(true, r.str("message").ifBlank { "Synced" }, r.str("heatmapUrl"))
+    }.getOrElse { SyncResult(false, it.message ?: "Sync failed") }
+
+    /** Test Case 3 run → CD_Runs / CD_Iterations tabs + raw JSON in Drive. */
+    suspend fun syncCdRun(run: CdRun): SyncResult = runCatching {
+        val r = post(CdExport.sheetPayload(run, apiKey))
+        if (r.str("ok") != "true") error(r.str("message").ifBlank { "Sync rejected" })
+        SyncResult(true, r.str("message").ifBlank { "Synced" })
     }.getOrElse { SyncResult(false, it.message ?: "Sync failed") }
 
     private fun b64(b: Bitmap, q: Int): String {

@@ -14,6 +14,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.marquis.wifiheatmap.data.TestSession
+import com.marquis.wifiheatmap.heatmap.HeatMetric
 import com.marquis.wifiheatmap.radio.WifiMath
 import java.io.File
 import java.text.SimpleDateFormat
@@ -62,6 +63,11 @@ object Exporters {
         kv("Tester", s.createdBy)
         kv("Phone", "${s.device.manufacturer} ${s.device.model}")
         kv("Phone Android / Firmware", "Android ${s.device.androidVersion} (API ${s.device.sdkInt}) / ${s.device.buildFirmware}")
+        if (s.hasThroughput) {
+            kv("Avg download (Mbps)", s.avgDl?.let { "%.1f".format(Locale.US, it) })
+            kv("Avg upload (Mbps)", s.avgUl?.let { "%.1f".format(Locale.US, it) })
+            kv("Throughput server", s.points.firstOrNull { it.tputServer.isNotBlank() }?.tputServer)
+        }
         s.stats?.let {
             kv("Coverage >= -67 dBm (%)", it.coverageGoodPct)
             kv("Coverage >= -75 dBm (%)", it.coverageFairPct)
@@ -70,7 +76,8 @@ object Exporters {
         }
         sb.append('\n')
         sb.append("Point,X (norm),Y (norm),Avg RSSI (dBm),Min,Max,Median,Std Dev,Samples,Quality,Avg Link (Mbps),Channel,Freq (MHz),BSSID,Roamed,Captured At,")
-        sb.append("Cell RAT,Cell PCI,Cell ARFCN,Cell Band,RSRP,RSRQ,SINR\n")
+        sb.append("Cell RAT,Cell PCI,Cell ARFCN,Cell Band,RSRP,RSRQ,SINR,")
+        sb.append("DL (Mbps),UL (Mbps),DL peak,UL peak,Throughput server,Streams,Seconds,Throughput error\n")
         for (p in s.points.sortedBy { it.index }) {
             val cell = p.cell
             val row = listOf(
@@ -81,6 +88,8 @@ object Exporters {
                 if (p.captured) p.avgLinkSpeed else "", p.channel.takeIf { it > 0 } ?: "", p.frequencyMhz.takeIf { it > 0 } ?: "",
                 p.bssid, if (p.roamed) "YES" else "", fmt(p.capturedAt),
                 cell?.rat ?: "", cell?.pci ?: "", cell?.arfcn ?: "", cell?.band ?: "", cell?.rsrp ?: "", cell?.rsrq ?: "", cell?.sinr ?: "",
+                p.dlMbps ?: "", p.ulMbps ?: "", p.dlPeakMbps ?: "", p.ulPeakMbps ?: "", p.tputServer,
+                p.tputStreams.takeIf { it > 0 } ?: "", p.tputSeconds.takeIf { it > 0 } ?: "", p.tputError,
             )
             sb.append(row.joinToString(",") { csvCell(it) }).append('\n')
         }
@@ -88,7 +97,8 @@ object Exporters {
     }
 
     /** A4 PDF: page 1 summary + heatmap, following pages point-by-point table. */
-    fun pdf(s: TestSession, heatmap: Bitmap?, out: File) {
+    fun pdf(s: TestSession, maps: Map<HeatMetric, Bitmap>, out: File) {
+        val heatmap = maps[HeatMetric.RSSI]
         val doc = PdfDocument()
         val W = 595; val H = 842; val m = 36f
         val title = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 18f; typeface = Typeface.DEFAULT_BOLD; color = Color.rgb(15, 23, 42) }
@@ -116,6 +126,8 @@ object Exporters {
             "Coverage ≥ −67 dBm" to (s.stats?.coverageGoodPct?.let { "$it %" } ?: "—"),
             "Coverage ≥ −75 dBm" to (s.stats?.coverageFairPct?.let { "$it %" } ?: "—"),
             "Points captured" to "${s.capturedCount} / ${s.points.size}",
+            "Avg download" to (s.avgDl?.let { "%.1f Mbps".format(Locale.US, it) } ?: "—"),
+            "Avg upload" to (s.avgUl?.let { "%.1f Mbps".format(Locale.US, it) } ?: "—"),
         )
         var y = m + 52
         val colW = (W - 2 * m) / 2
@@ -135,9 +147,23 @@ object Exporters {
         }
         doc.finishPage(page)
 
+        // Test Case 2 heatmaps, one page each
+        for (metric in listOf(HeatMetric.DOWNLOAD, HeatMetric.UPLOAD)) {
+            val bmp = maps[metric] ?: continue
+            pageNo++
+            page = doc.startPage(PdfDocument.PageInfo.Builder(W, H, pageNo).create())
+            c = page.canvas
+            c.drawText("${metric.title} heatmap (Test Case 2)", m, m + 12, h2)
+            val maxW = W - 2 * m
+            val maxH = H - 2 * m - 24
+            val sc = minOf(maxW / bmp.width, maxH / bmp.height)
+            c.drawBitmap(bmp, null, RectF(m, m + 24, m + bmp.width * sc, m + 24 + bmp.height * sc), Paint(Paint.FILTER_BITMAP_FLAG))
+            doc.finishPage(page)
+        }
+
         // table pages
-        val cols = listOf("Pt", "Avg", "Min", "Max", "Med", "SD", "N", "Quality", "Link", "Ch", "BSSID", "Time")
-        val xs = floatArrayOf(0f, 24f, 58f, 86f, 114f, 144f, 170f, 192f, 250f, 284f, 306f, 400f)
+        val cols = listOf("Pt", "Avg", "Min", "Max", "SD", "N", "Quality", "Link", "Ch", "↓Mbps", "↑Mbps", "BSSID", "Time")
+        val xs = floatArrayOf(0f, 22f, 52f, 78f, 104f, 128f, 148f, 202f, 232f, 254f, 292f, 330f, 452f)
         val rows = s.points.sortedBy { it.index }
         var idx = 0
         while (idx < rows.size || idx == 0) {
@@ -154,10 +180,11 @@ object Exporters {
                 val p = rows[idx]
                 val v = if (p.captured) listOf(
                     "${p.index}", "%.1f".format(Locale.US, p.avgRssi), "${p.minRssi}", "${p.maxRssi}",
-                    "%.1f".format(Locale.US, p.medianRssi), "%.1f".format(Locale.US, p.stdDev), "${p.sampleCount}",
+                    "%.1f".format(Locale.US, p.stdDev), "${p.sampleCount}",
                     WifiMath.quality(p.avgRssi), "%.0f".format(Locale.US, p.avgLinkSpeed), "${p.channel}",
+                    p.dlMbps?.let { "%.0f".format(Locale.US, it) } ?: "—", p.ulMbps?.let { "%.0f".format(Locale.US, it) } ?: "—",
                     p.bssid + if (p.roamed) " (roamed)" else "", fmt(p.capturedAt).takeLast(8),
-                ) else listOf("${p.index}", "—", "", "", "", "", "0", "not captured", "", "", "", "")
+                ) else listOf("${p.index}", "—", "", "", "", "0", "not captured", "", "", "", "", "", "")
                 v.forEachIndexed { i, t -> c.drawText(t, m + xs[i], y, body) }
                 y += 13
                 idx++
@@ -171,54 +198,83 @@ object Exporters {
 
     // ------------------------------------------------------------ saving / sharing
 
-    /** Saves into the public Downloads/ONT_Heatmaps folder (Android 10+ scoped storage, no permission needed). */
-    fun saveToDownloads(ctx: Context, name: String, mime: String, write: (java.io.OutputStream) -> Unit): Uri? {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ONT_Heatmaps")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+    data class Saved(val uri: Uri, val where: String)
+
+    /**
+     * Saves into Downloads/ONT_Heatmaps. Tries MediaStore (Android 10+), then the legacy public folder,
+     * then the app's own external folder – so exports never silently fail.
+     */
+    fun saveToDownloads(ctx: Context, name: String, mime: String, write: (java.io.OutputStream) -> Unit): Saved? {
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ONT_Heatmaps")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = ctx.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("insert failed")
+            try {
+                resolver.openOutputStream(uri)?.use(write) ?: error("no stream")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                return Saved(uri, "Downloads/ONT_Heatmaps/$name")
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
         }
-        val resolver = ctx.contentResolver
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-        return try {
-            resolver.openOutputStream(uri)?.use(write)
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri
-        } catch (e: Exception) {
-            resolver.delete(uri, null, null)
-            null
+        @Suppress("DEPRECATION")
+        runCatching {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ONT_Heatmaps").apply { mkdirs() }
+            val f = File(dir, name)
+            f.outputStream().use(write)
+            return Saved(Uri.fromFile(f), "Downloads/ONT_Heatmaps/$name")
         }
+        return runCatching {
+            val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "ONT_Heatmaps").apply { mkdirs() }
+            val f = File(dir, name)
+            f.outputStream().use(write)
+            Saved(Uri.fromFile(f), f.absolutePath.substringAfter("/Android/").let { "Android/$it" })
+        }.getOrNull()
     }
 
-    fun saveJpg(ctx: Context, s: TestSession, bmp: Bitmap): Uri? =
-        saveToDownloads(ctx, baseName(s) + ".jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+    fun saveJpg(ctx: Context, s: TestSession, bmp: Bitmap, suffix: String = ""): Saved? =
+        saveToDownloads(ctx, baseName(s) + suffix + ".jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
 
-    fun saveCsv(ctx: Context, s: TestSession): Uri? =
+    fun saveCsv(ctx: Context, s: TestSession): Saved? =
         saveToDownloads(ctx, baseName(s) + ".csv", "text/csv") { it.write(csv(s).toByteArray()) }
 
-    fun savePdf(ctx: Context, s: TestSession, bmp: Bitmap?): Uri? {
+    fun saveText(ctx: Context, name: String, mime: String, text: String): Saved? =
+        saveToDownloads(ctx, name, mime) { it.write(text.toByteArray()) }
+
+    fun savePdf(ctx: Context, s: TestSession, maps: Map<HeatMetric, Bitmap>): Saved? {
         val tmp = File(ctx.cacheDir, "exports").apply { mkdirs() }.let { File(it, baseName(s) + ".pdf") }
-        pdf(s, bmp, tmp)
+        pdf(s, maps, tmp)
         return saveToDownloads(ctx, tmp.name, "application/pdf") { os -> tmp.inputStream().use { it.copyTo(os) } }
     }
 
-    /** Share JPG + CSV + PDF together (mail, WhatsApp, Teams, Drive…). */
-    fun shareAll(ctx: Context, s: TestSession, bmp: Bitmap?) {
+    /** Share JPG(s) + CSV + PDF together (mail, WhatsApp, Teams, Drive…). */
+    fun shareAll(ctx: Context, s: TestSession, maps: Map<HeatMetric, Bitmap>) {
         val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
         val files = ArrayList<File>()
-        bmp?.let { b -> File(dir, baseName(s) + ".jpg").also { f -> f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 92, it) }; files += f } }
+        for ((m, b) in maps) {
+            File(dir, baseName(s) + m.fileSuffix + ".jpg").also { f -> f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 92, it) }; files += f }
+        }
         File(dir, baseName(s) + ".csv").also { it.writeText(csv(s)); files += it }
-        File(dir, baseName(s) + ".pdf").also { pdf(s, bmp, it); files += it }
+        File(dir, baseName(s) + ".pdf").also { pdf(s, maps, it); files += it }
+        shareFiles(ctx, files, "WiFi heatmap – ${baseName(s)}")
+    }
+
+    fun shareFiles(ctx: Context, files: List<File>, subject: String) {
         val uris = ArrayList<Uri>(files.map { FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", it) })
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        val intent = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
             type = "*/*"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            putExtra(Intent.EXTRA_SUBJECT, "WiFi heatmap – ${baseName(s)}")
+            if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris[0]) else putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            putExtra(Intent.EXTRA_SUBJECT, subject)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        ctx.startActivity(Intent.createChooser(intent, "Share heatmap report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        ctx.startActivity(Intent.createChooser(intent, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 }

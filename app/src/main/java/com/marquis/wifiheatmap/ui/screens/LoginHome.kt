@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SyncAlt
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -183,6 +184,7 @@ fun HomeScreen(
     onNewSurvey: () -> Unit,
     onOpen: (String) -> Unit,
     onRadio: () -> Unit,
+    onConnDisc: () -> Unit,
     onSettings: () -> Unit,
     onLogout: () -> Unit,
 ) {
@@ -212,9 +214,15 @@ fun HomeScreen(
             item { LiveWifiCard(live) }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ActionTile("New survey", "ONT heatmap test", Icons.Rounded.Add, Brand.Primary, Modifier.weight(1f), onNewSurvey)
+                    ActionTile("New survey", "TC1+2 · RSSI + throughput heatmap", Icons.Rounded.Add, Brand.Primary, Modifier.weight(1f), onNewSurvey)
                     ActionTile("Radio monitor", "Wi-Fi + cellular L1/L2", Icons.Rounded.Radar, Brand.Cyan, Modifier.weight(1f), onRadio)
                 }
+            }
+            item {
+                ActionTile(
+                    "Connect–Disconnect test", "TC3 · Wi-Fi OFF/ON, auto-connect, IPv4/IPv6 + ping · Master/slave",
+                    Icons.Rounded.SyncAlt, Brand.Amber, Modifier.fillMaxWidth(), onConnDisc,
+                )
             }
             item {
                 ActionTile(

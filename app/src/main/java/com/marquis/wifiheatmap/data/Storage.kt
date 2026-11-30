@@ -154,6 +154,59 @@ class AppSettings(context: Context) {
     var showWalkPath: Boolean
         get() = p.getBoolean("walkPath", true)
         set(v) = p.edit().putBoolean("walkPath", v).apply()
+
+    // ---------------------------------------------------------------- Test Case 2 – throughput per point
+
+    /** "LAN" (WTH1 server: Master app or tools/wifi_test_server.py), "INTERNET" (speed.cloudflare.com) or "OFF". */
+    var tputMode: String
+        get() = p.getString("tputMode", "LAN") ?: "LAN"
+        set(v) = p.edit().putString("tputMode", v).apply()
+
+    /** Blank = auto-discover a Master app on the ONT LAN. */
+    var tputHost: String
+        get() = p.getString("tputHost", "") ?: ""
+        set(v) = p.edit().putString("tputHost", v.trim()).apply()
+
+    var tputPort: Int
+        get() = p.getInt("tputPort", 5299)
+        set(v) = p.edit().putInt("tputPort", v.coerceIn(1, 65535)).apply()
+
+    var tputSeconds: Int
+        get() = p.getInt("tputSeconds", 5)
+        set(v) = p.edit().putInt("tputSeconds", v.coerceIn(3, 30)).apply()
+
+    var tputStreams: Int
+        get() = p.getInt("tputStreams", 4)
+        set(v) = p.edit().putInt("tputStreams", v.coerceIn(1, 16)).apply()
+
+    /** "BOTH" | "DOWN" | "UP" */
+    var tputDirection: String
+        get() = p.getString("tputDirection", "BOTH") ?: "BOTH"
+        set(v) = p.edit().putString("tputDirection", v).apply()
+
+    // ---------------------------------------------------------------- Test Case 3 / slave
+
+    var cdConfigJson: String
+        get() = p.getString("cdConfig", "") ?: ""
+        set(v) = p.edit().putString("cdConfig", v).apply()
+
+    var slaveEnabled: Boolean
+        get() = p.getBoolean("slaveEnabled", false)
+        set(v) = p.edit().putBoolean("slaveEnabled", v).apply()
+
+    /** Blank = discover the Master by its UDP beacon. */
+    var masterHost: String
+        get() = p.getString("masterHost", "") ?: ""
+        set(v) = p.edit().putString("masterHost", v.trim()).apply()
+
+    var deviceName: String
+        get() = p.getString("deviceName", "") ?: ""
+        set(v) = p.edit().putString("deviceName", v.trim()).apply()
+
+    val deviceId: String
+        get() = p.getString("deviceId", null) ?: java.util.UUID.randomUUID().toString().take(8).also {
+            p.edit().putString("deviceId", it).apply()
+        }
 }
 
 fun currentDeviceInfo(): DeviceInfo = DeviceInfo(

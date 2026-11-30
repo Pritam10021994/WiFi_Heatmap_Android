@@ -26,6 +26,8 @@ class HeatField(
     private val geom: PlanGeometry?,
     planWidth: Int,
     planHeight: Int,
+    /** false → pure IDW (used for throughput, which does not follow a log-distance law). */
+    physicalModel: Boolean = true,
 ) {
     // aspect-correct unit space: longest side = 1
     private val sx: Double = planWidth.toDouble() / max(planWidth, planHeight)
@@ -43,7 +45,7 @@ class HeatField(
     val pathLossExponent: Double get() = b / 10.0
 
     init {
-        useModel = ont != null && samples.size >= 3
+        useModel = physicalModel && ont != null && samples.size >= 3
         if (useModel) fit()
         residuals = DoubleArray(samples.size) { samples[it].rssi - model(samples[it].pos) }
         radius = blobRadius()
@@ -157,6 +159,15 @@ class HeatField(
     }
 
     companion object {
+        /** Linear "nice" scale for throughput (Mbps): multiples of 10, at least 20 wide, never below 0. */
+        fun autoScaleLinear(values: List<Double>): Pair<Int, Int> {
+            if (values.isEmpty()) return 0 to 100
+            var lo = (floor(values.min() / 10.0).toInt() * 10).coerceAtLeast(0)
+            var hi = ceil(values.max() / 10.0).toInt() * 10
+            if (hi - lo < 20) { hi = lo + 20 }
+            return lo to hi
+        }
+
         /** Data-driven scale like the reference heatmap (e.g. −60…−36 dBm), at least 12 dB wide. */
         fun autoScale(values: List<Double>): Pair<Int, Int> {
             if (values.isEmpty()) return -90 to -30

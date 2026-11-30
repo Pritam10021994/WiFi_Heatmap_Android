@@ -22,10 +22,12 @@ import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifiheatmap.floorplan.FloorPlanAnalyzer
 import com.marquis.wifiheatmap.floorplan.PlanGeometry
 import com.marquis.wifiheatmap.floorplan.analyze
+import com.marquis.wifiheatmap.heatmap.HeatMetric
 import com.marquis.wifiheatmap.heatmap.HeatmapRenderer
 import com.marquis.wifiheatmap.radio.ApInfo
 import com.marquis.wifiheatmap.radio.CaptureEngine
 import com.marquis.wifiheatmap.radio.CellularReader
+import com.marquis.wifiheatmap.radio.ThroughputRunner
 import com.marquis.wifiheatmap.radio.WifiReader
 import com.marquis.wifiheatmap.radio.WifiSnapshot
 import com.marquis.wifiheatmap.sync.SyncClient
@@ -51,6 +53,11 @@ data class CaptureUi(
     val elapsed: Int = 0,
     val total: Int = 12,
     val liveRssi: List<Int> = emptyList(),
+    /** "" while sampling RSSI, otherwise the running throughput phase (e.g. "↓ Download"). */
+    val tputPhase: String = "",
+    val liveMbps: Double = 0.0,
+    val lastDl: Double? = null,
+    val lastUl: Double? = null,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -62,6 +69,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val wifi = WifiReader(app)
     private val cell = CellularReader(app)
     private val engine = CaptureEngine(wifi, cell)
+    val tput = ThroughputRunner(app)
 
     private val _user = MutableStateFlow(users.currentUser)
     val user: StateFlow<String?> = _user.asStateFlow()
@@ -93,6 +101,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _heatmap = MutableStateFlow<Bitmap?>(null)
     val heatmap: StateFlow<Bitmap?> = _heatmap.asStateFlow()
+    /** Test Case 2 heatmaps (download / upload), empty when no throughput was measured. */
+    private val _tputMaps = MutableStateFlow<Map<HeatMetric, Bitmap>>(emptyMap())
+    val tputMaps: StateFlow<Map<HeatMetric, Bitmap>> = _tputMaps.asStateFlow()
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages
@@ -163,7 +174,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             createdAt = System.currentTimeMillis(),
             device = currentDeviceInfo(),
         )
-        _plan.value = null; geom = null; _heatmap.value = null
+        _plan.value = null; geom = null; _heatmap.value = null; _tputMaps.value = emptyMap()
         _capture.value = CaptureUi(total = settings.captureSeconds)
         _current.value = s
         autoFillFromWifi()
@@ -177,6 +188,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val (bmp, hm, g) = withContext(Dispatchers.Default) {
                 val b = repo.loadBitmap(id, s.floorPlanFile)
                 val h = repo.loadBitmap(id, s.heatmapFile)
+                _tputMaps.value = buildMap {
+                    repo.loadBitmap(id, s.heatmapDlFile)?.let { put(HeatMetric.DOWNLOAD, it) }
+                    repo.loadBitmap(id, s.heatmapUlFile)?.let { put(HeatMetric.UPLOAD, it) }
+                }
                 Triple(b, h, b?.let { runCatching { FloorPlanAnalyzer.analyze(it).second }.getOrNull() })
             }
             _plan.value = bmp
@@ -236,6 +251,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _plan.value = bmp
                 geom = ag.second
                 _heatmap.value = null
+                _tputMaps.value = emptyMap()
                 update(
                     s.copy(
                         floorPlanFile = name, floorPlanWidth = bmp.width, floorPlanHeight = bmp.height,
@@ -361,16 +377,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val s = _current.value ?: return@launch
             val base = s.points.firstOrNull { it.index == idx } ?: return@launch
-            val updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid)
+            var updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid)
             if (!updated.captured) toast("No Wi-Fi samples – connect the phone to the ONT SSID")
             else if (updated.roamed) toast("Point $idx: phone was on a different BSSID (${updated.bssid})")
+
+            // ---- Test Case 2: throughput at the same point
+            if (updated.captured && settings.tputMode != "OFF") {
+                val rssiList = samples.map { it.rssi }
+                val out = tput.run(settings) { phase, mbps ->
+                    _capture.value = CaptureUi(idx, true, secs, secs, rssiList, tputPhase = phase, liveMbps = mbps)
+                }
+                updated = updated.copy(
+                    dlMbps = out.dl?.takeIf { it.ok }?.mbps,
+                    ulMbps = out.ul?.takeIf { it.ok }?.mbps,
+                    dlPeakMbps = out.dl?.takeIf { it.ok }?.peakMbps,
+                    ulPeakMbps = out.ul?.takeIf { it.ok }?.peakMbps,
+                    tputServer = out.server,
+                    tputStreams = settings.tputStreams,
+                    tputSeconds = settings.tputSeconds,
+                    tputError = out.error,
+                )
+                if (out.error.isNotBlank()) toast("Point $idx throughput: ${out.error}")
+            }
+
             val pts = s.points.map { if (it.index == idx) updated else it }
             update(s.copy(points = pts, testStart = if (s.testStart == 0L) System.currentTimeMillis() else s.testStart,
                 status = SessionStatus.SURVEYING))
             val next = pts.sortedBy { it.index }.firstOrNull { !it.captured && it.index > idx }?.index
                 ?: pts.sortedBy { it.index }.firstOrNull { !it.captured }?.index
             _capture.value = CaptureUi(pointIndex = next ?: idx, running = false, elapsed = secs, total = secs,
-                liveRssi = samples.map { it.rssi })
+                liveRssi = samples.map { it.rssi }, lastDl = updated.dlMbps, lastUl = updated.ulMbps)
         }
     }
 
@@ -381,21 +417,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ step 12/13: heatmap
 
+    /** Renders RSSI (TC1) and – when measured – download/upload (TC2) heatmaps and saves them. */
+    private suspend fun renderAll(plan: Bitmap, s: TestSession): TestSession {
+        val maps = withContext(Dispatchers.Default) {
+            buildMap {
+                put(HeatMetric.RSSI, HeatmapRenderer.render(plan, s, geom, settings.autoScale, settings.showWalkPath, HeatMetric.RSSI))
+                if (s.points.any { it.dlMbps != null }) put(HeatMetric.DOWNLOAD, HeatmapRenderer.render(plan, s, geom, settings.autoScale, settings.showWalkPath, HeatMetric.DOWNLOAD))
+                if (s.points.any { it.ulMbps != null }) put(HeatMetric.UPLOAD, HeatmapRenderer.render(plan, s, geom, settings.autoScale, settings.showWalkPath, HeatMetric.UPLOAD))
+            }
+        }
+        withContext(Dispatchers.IO) {
+            repo.saveBitmap(s.id, "heatmap.jpg", maps.getValue(HeatMetric.RSSI).bitmap, 93)
+            maps[HeatMetric.DOWNLOAD]?.let { repo.saveBitmap(s.id, "heatmap_dl.jpg", it.bitmap, 93) }
+            maps[HeatMetric.UPLOAD]?.let { repo.saveBitmap(s.id, "heatmap_ul.jpg", it.bitmap, 93) }
+        }
+        _heatmap.value = maps.getValue(HeatMetric.RSSI).bitmap
+        _tputMaps.value = maps.filterKeys { it != HeatMetric.RSSI }.mapValues { it.value.bitmap }
+        return s.copy(
+            heatmapFile = "heatmap.jpg",
+            heatmapDlFile = if (HeatMetric.DOWNLOAD in maps) "heatmap_dl.jpg" else null,
+            heatmapUlFile = if (HeatMetric.UPLOAD in maps) "heatmap_ul.jpg" else null,
+            stats = maps.getValue(HeatMetric.RSSI).stats,
+        )
+    }
+
     fun generateHeatmap(onDone: () -> Unit) {
         val s0 = _current.value ?: return
         val plan = _plan.value ?: run { toast("No layout loaded"); return }
         if (s0.capturedCount < 1) { toast("Capture at least one point"); return }
         viewModelScope.launch {
-            _busy.value = "Generating heatmap…"
+            _busy.value = if (s0.hasThroughput) "Generating RSSI + throughput heatmaps…" else "Generating heatmap…"
             try {
-                val s = s0.copy(testEnd = System.currentTimeMillis())
-                val res = withContext(Dispatchers.Default) {
-                    HeatmapRenderer.render(plan, s, geom, settings.autoScale, settings.showWalkPath)
-                }
-                val f = withContext(Dispatchers.IO) { repo.saveBitmap(s.id, "heatmap.jpg", res.bitmap, 93) }
-                _heatmap.value = res.bitmap
-                update(s.copy(heatmapFile = f.name, stats = res.stats,
-                    status = if (s.status == SessionStatus.SYNCED) SessionStatus.SYNCED else SessionStatus.COMPLETED))
+                val s = renderAll(plan, s0.copy(testEnd = System.currentTimeMillis()))
+                update(s.copy(status = if (s.status == SessionStatus.SYNCED) SessionStatus.SYNCED else SessionStatus.COMPLETED))
                 onDone()
             } catch (e: Exception) {
                 toast("Heatmap failed: ${e.message}")
@@ -412,30 +466,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (s.capturedCount < 1) return
         viewModelScope.launch {
             _busy.value = "Re-rendering…"
-            val res = withContext(Dispatchers.Default) { HeatmapRenderer.render(plan, s, geom, settings.autoScale, settings.showWalkPath) }
-            withContext(Dispatchers.IO) { repo.saveBitmap(s.id, "heatmap.jpg", res.bitmap, 93) }
-            _heatmap.value = res.bitmap
-            update(s.copy(stats = res.stats, heatmapFile = "heatmap.jpg"))
-            _busy.value = null
+            try { update(renderAll(plan, s)) } finally { _busy.value = null }
         }
     }
 
-    fun exportJpg() = export("JPG") { s -> _heatmap.value?.let { Exporters.saveJpg(ctx, s, it) } }
-    fun exportCsv() = export("CSV") { s -> Exporters.saveCsv(ctx, s) }
-    fun exportPdf() = export("PDF") { s -> Exporters.savePdf(ctx, s, _heatmap.value) }
+    private fun bitmapFor(m: HeatMetric): Bitmap? = if (m == HeatMetric.RSSI) _heatmap.value else _tputMaps.value[m]
 
-    private fun export(kind: String, block: (TestSession) -> Uri?) {
+    private fun allMaps(): Map<HeatMetric, Bitmap> = buildMap {
+        _heatmap.value?.let { put(HeatMetric.RSSI, it) }
+        putAll(_tputMaps.value)
+    }
+
+    fun exportJpg(metric: HeatMetric = HeatMetric.RSSI) = export("JPG") { s -> bitmapFor(metric)?.let { Exporters.saveJpg(ctx, s, it, metric.fileSuffix) } }
+    fun exportCsv() = export("CSV") { s -> Exporters.saveCsv(ctx, s) }
+    fun exportPdf() = export("PDF") { s -> Exporters.savePdf(ctx, s, allMaps()) }
+
+    private fun export(kind: String, block: (TestSession) -> Exporters.Saved?) {
         val s = _current.value ?: return
         viewModelScope.launch {
-            val uri = withContext(Dispatchers.IO) { runCatching { block(s) }.getOrNull() }
-            toast(if (uri != null) "$kind saved to Downloads/ONT_Heatmaps/${Exporters.baseName(s)}" else "$kind export failed")
+            val saved = withContext(Dispatchers.IO) { runCatching { block(s) }.getOrNull() }
+            toast(if (saved != null) "$kind saved to ${saved.where}" else "$kind export failed – use Share instead")
         }
     }
 
     fun shareAll() {
         val s = _current.value ?: return
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { Exporters.shareAll(ctx, s, _heatmap.value) } }
+            runCatching { withContext(Dispatchers.IO) { Exporters.shareAll(ctx, s, allMaps()) } }
                 .onFailure { toast("Share failed: ${it.message}") }
         }
     }
@@ -455,8 +512,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _syncing.value = true
         try {
             val hm = withContext(Dispatchers.IO) { repo.loadBitmap(s.id, s.heatmapFile) }
+            val dlMap = withContext(Dispatchers.IO) { repo.loadBitmap(s.id, s.heatmapDlFile) }
+            val ulMap = withContext(Dispatchers.IO) { repo.loadBitmap(s.id, s.heatmapUlFile) }
             val fp = withContext(Dispatchers.IO) { repo.loadBitmap(s.id, s.floorPlanFile) }
-            val r = client().syncSession(s, hm, fp)
+            val r = client().syncSession(s, hm, fp, dlMap, ulMap)
             return if (r.ok) {
                 val ns = s.copy(status = SessionStatus.SYNCED, syncedAt = System.currentTimeMillis(), driveUrl = r.heatmapUrl)
                 withContext(Dispatchers.IO) { repo.save(ns); _sessions.value = repo.all() }

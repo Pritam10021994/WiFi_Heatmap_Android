@@ -31,10 +31,10 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew testReleaseUnitTest assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log
+          ./gradlew :protocol:test testReleaseUnitTest assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
           echo "status=$status" >> "$GITHUB_OUTPUT"
-          grep -E '^e: ' build.log | head -40 | while read -r line; do echo "::error::$line"; done
+          grep -E '^e: |FAILED|AssertionError' build.log | head -40 | while read -r line; do echo "::error::$line"; done
           exit $status
 
       - name: Publish build report to ci-logs branch
@@ -48,7 +48,9 @@ jobs:
             echo "result: ${{ steps.build.outcome }}"
             echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "----- errors -----"
-            grep -E '^e: |^w: .*(deprecat)?|What went wrong|error:|FAILURE|Exception' "$GITHUB_WORKSPACE/build.log" | grep -v '^w: ' | head -150 || true
+            grep -E '^e: |What went wrong|error:|FAILURE|FAILED|AssertionError|Exception' "$GITHUB_WORKSPACE/build.log" | head -150 || true
+            echo "----- test reports -----"
+            for f in $(find "$GITHUB_WORKSPACE" -path '*test-results*' -name '*.xml' 2>/dev/null); do grep -A3 '<failure' "$f" | head -30; done || true
             echo "----- tail -----"
             tail -80 "$GITHUB_WORKSPACE/build.log" || true
           } > report.txt
@@ -59,17 +61,20 @@ jobs:
           git commit -qm "CI report ${GITHUB_SHA}"
           git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
 
-      - name: Rename APK
+      - name: Rename APKs
         if: steps.build.outcome == 'success'
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk out/ONT-WiFi-Heatmap.apk
+          if [ -f master/build/outputs/apk/release/master-release.apk ]; then
+            cp master/build/outputs/apk/release/master-release.apk out/ONT-WiFi-Master.apk
+          fi
 
       - uses: actions/upload-artifact@v4
         if: steps.build.outcome == 'success'
         with:
-          name: ONT-WiFi-Heatmap-apk
-          path: out/ONT-WiFi-Heatmap.apk
+          name: ONT-WiFi-apks
+          path: out/*.apk
 
       - name: Publish "latest" release with APK
         if: steps.build.outcome == 'success'
@@ -77,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest --cleanup-tag -y || true
-          gh release create latest out/ONT-WiFi-Heatmap.apk \
-            --title "ONT WiFi Heatmap – latest build" \
-            --notes "Auto-built from ${GITHUB_SHA::7}. Install ONT-WiFi-Heatmap.apk on any Android 10+ device." \
+          gh release create latest out/*.apk \
+            --title "ONT WiFi Heatmap + Master – latest build" \
+            --notes "Auto-built from ${GITHUB_SHA::7}. ONT-WiFi-Heatmap.apk = tester/slave app (TC1–TC3) on every Android 10+ phone. ONT-WiFi-Master.apk = controller for 5–10 slave phones." \
             --target "${GITHUB_SHA}"

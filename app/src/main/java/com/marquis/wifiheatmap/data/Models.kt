@@ -123,6 +123,15 @@ data class MeasurementPoint(
     val capturedAt: Long = 0,
     val samples: List<RssiSample> = emptyList(),
     val cell: CellSnapshot? = null,
+    // ---- Test Case 2: throughput at the same point
+    val dlMbps: Double? = null,
+    val ulMbps: Double? = null,
+    val dlPeakMbps: Double? = null,
+    val ulPeakMbps: Double? = null,
+    val tputServer: String = "",
+    val tputStreams: Int = 0,
+    val tputSeconds: Int = 0,
+    val tputError: String = "",
 )
 
 @Serializable
@@ -155,10 +164,15 @@ data class TestSession(
     val testEnd: Long = 0,
     val status: SessionStatus = SessionStatus.DRAFT,
     val heatmapFile: String? = null,
+    val heatmapDlFile: String? = null,
+    val heatmapUlFile: String? = null,
     val stats: HeatmapStats? = null,
     val syncedAt: Long = 0,
     val driveUrl: String = "",
 ) {
     val capturedCount: Int get() = points.count { it.captured }
     val captured: List<MeasurementPoint> get() = points.filter { it.captured }
+    val hasThroughput: Boolean get() = points.any { it.dlMbps != null || it.ulMbps != null }
+    val avgDl: Double? get() = points.mapNotNull { it.dlMbps }.takeIf { it.isNotEmpty() }?.average()
+    val avgUl: Double? get() = points.mapNotNull { it.ulMbps }.takeIf { it.isNotEmpty() }?.average()
 }

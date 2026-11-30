@@ -152,6 +152,12 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     var newAdmin by remember { mutableStateOf(false) }
     val admin = vm.isAdmin
     val dev = remember { currentDeviceInfo() }
+    var tMode by remember { mutableStateOf(vm.settings.tputMode) }
+    var tHost by remember { mutableStateOf(vm.settings.tputHost) }
+    var tPort by remember { mutableStateOf(vm.settings.tputPort.toString()) }
+    var tSecs by remember { mutableIntStateOf(vm.settings.tputSeconds) }
+    var tStreams by remember { mutableIntStateOf(vm.settings.tputStreams) }
+    var tDir by remember { mutableStateOf(vm.settings.tputDirection) }
 
     Scaffold(containerColor = Brand.Bg, topBar = { AppBar("Settings", null, onBack) }) { pad ->
         Column(
@@ -198,6 +204,52 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Draw walking route on heatmap", Modifier.weight(1f), fontSize = 14.sp)
                     Switch(walk, { walk = it; vm.settings.showWalkPath = it })
+                }
+            }
+
+            SectionCard(title = "THROUGHPUT PER POINT (TEST CASE 2)") {
+                Text("Runs right after the RSSI capture at every point, always over Wi-Fi (even if mobile data is on).",
+                    color = Brand.Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("LAN" to "LAN server", "INTERNET" to "Internet", "OFF" to "Off").forEachIndexed { i, (k, l) ->
+                        SegmentedButton(selected = tMode == k, onClick = { tMode = k; vm.settings.tputMode = k },
+                            shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(l) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                when (tMode) {
+                    "LAN" -> {
+                        Text("Measures the ONT Wi-Fi link only. Server = Master app (auto-found) or tools/wifi_test_server.py on a PC wired to the ONT.",
+                            color = Brand.Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(tHost, { tHost = it; vm.settings.tputHost = it }, label = { Text("Server IP (blank = Master app)") },
+                                singleLine = true, modifier = Modifier.weight(1f))
+                            OutlinedTextField(tPort, { v -> tPort = v.filter { it.isDigit() }.take(5); tPort.toIntOrNull()?.let { vm.settings.tputPort = it } },
+                                label = { Text("Port") }, singleLine = true, modifier = Modifier.width(96.dp))
+                        }
+                    }
+                    "INTERNET" -> Text("HTTP test to speed.cloudflare.com – end-to-end through the ONT WAN (includes ISP limits).",
+                        color = Brand.Muted, fontSize = 12.sp)
+                    else -> Text("Only RSSI is captured at each point.", color = Brand.Muted, fontSize = 12.sp)
+                }
+                if (tMode != "OFF") {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Direction", fontSize = 14.sp)
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        listOf("BOTH" to "↓ + ↑", "DOWN" to "↓ only", "UP" to "↑ only").forEachIndexed { i, (k, l) ->
+                            SegmentedButton(selected = tDir == k, onClick = { tDir = k; vm.settings.tputDirection = k },
+                                shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(l) }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("Duration per direction: $tSecs s", fontSize = 14.sp)
+                    androidx.compose.material3.Slider(value = tSecs.toFloat(), onValueChange = { tSecs = it.toInt(); vm.settings.tputSeconds = tSecs },
+                        valueRange = 3f..30f, steps = 26)
+                    Text("Parallel TCP streams: $tStreams", fontSize = 14.sp)
+                    androidx.compose.material3.Slider(value = tStreams.toFloat(), onValueChange = { tStreams = it.toInt(); vm.settings.tputStreams = tStreams },
+                        valueRange = 1f..16f, steps = 14)
                 }
             }
 

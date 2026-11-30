@@ -12,9 +12,11 @@ android {
     defaultConfig {
         applicationId = "com.marquis.wifiheatmap"
         minSdk = 29          // Android 10+
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        // targetSdk 28 on purpose: Android 10+ only lets apps targeting API ≤ 28 switch Wi-Fi OFF/ON
+        // (WifiManager.setWifiEnabled) – required by Test Case 3. Internal distribution only (no Play Store).
+        targetSdk = 28
+        versionCode = 2
+        versionName = "1.1.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -53,6 +55,7 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
+        disable += setOf("ExpiredTargetSdkVersion", "OldTargetApi")
     }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
@@ -80,6 +83,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(project(":protocol"))
 
     testImplementation("junit:junit:4.13.2")
 }

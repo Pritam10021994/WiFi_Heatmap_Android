@@ -1,0 +1,126 @@
+package com.marquis.wifiheatmap.cd
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.marquis.wifiheatmap.MainActivity
+import com.marquis.wifiheatmap.R
+import com.marquis.wifiheatmap.data.AppSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+
+/**
+ * Process-wide owner of the Test Case 3 engine and the slave agent, so tests keep running when the
+ * user leaves the screen. A foreground service is kept alive whenever a test runs or slave mode is on.
+ */
+class TestRuntime private constructor(val app: Context) {
+    val settings = AppSettings(app)
+    val link = WifiLink(app).also { it.start() }
+    val store = CdRunStore(app)
+    val engine = CdEngine(app, link, store, settings)
+    val slave = SlaveAgent(app, settings, engine, link)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    init {
+        // safety net: if the app died while it had Wi-Fi switched OFF, switch it back ON
+        if (link.forcedOff && !link.isEnabled()) link.setEnabled(true)
+        slave.resumeIfEnabled()
+        scope.launch {
+            combine(engine.ui, slave.ui) { e, s -> e.running || e.state.name == "WIFI_OFF_TIMER" || s.enabled }
+                .distinctUntilChanged()
+                .collect { active -> if (active) TestService.start(app) else TestService.stop(app) }
+        }
+        scope.launch {
+            slave.identify.collect { secs -> identify(secs) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun identify(secs: Int) {
+        runCatching {
+            val v = app.getSystemService(Vibrator::class.java)
+            v?.vibrate(VibrationEffect.createWaveform(LongArray(secs.coerceIn(1, 10) * 2) { if (it % 2 == 0) 300 else 200 }, -1))
+        }
+        runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100).startTone(ToneGenerator.TONE_PROP_BEEP2, 600) }
+    }
+
+    companion object {
+        @SuppressLint("StaticFieldLeak")
+        @Volatile private var instance: TestRuntime? = null
+        fun get(context: Context): TestRuntime =
+            instance ?: synchronized(this) { instance ?: TestRuntime(context.applicationContext).also { instance = it } }
+    }
+}
+
+class TestService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var job: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Wi-Fi tests", NotificationManager.IMPORTANCE_LOW))
+        startForeground(NOTIF_ID, build("Preparing…"))
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ontwifi:test").apply { setReferenceCounted(false); acquire(12 * 60 * 60 * 1000L) }
+        val rt = TestRuntime.get(this)
+        job = scope.launch {
+            combine(rt.engine.ui, rt.slave.ui) { e, s ->
+                when {
+                    e.running -> "Iteration ${e.iteration}${if (e.total > 0) "/${e.total}" else ""} · ${e.phase}"
+                    e.state.name == "WIFI_OFF_TIMER" -> e.phase
+                    s.enabled -> "Slave mode · ${s.status}"
+                    else -> "Idle"
+                }
+            }.distinctUntilChanged().collect { text -> nm.notify(NOTIF_ID, build(text)) }
+        }
+    }
+
+    private fun build(text: String): Notification {
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("ONT Wi-Fi connect-disconnect test")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onDestroy() {
+        job?.cancel()
+        runCatching { wakeLock?.release() }
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val CHANNEL = "tests"
+        private const val NOTIF_ID = 42
+        fun start(c: Context) { runCatching { ContextCompat.startForegroundService(c, Intent(c, TestService::class.java)) } }
+        fun stop(c: Context) { c.stopService(Intent(c, TestService::class.java)) }
+    }
+}

@@ -1,0 +1,237 @@
+package com.marquis.wifitest.protocol
+
+import kotlinx.serialization.Serializable
+import kotlin.math.roundToLong
+
+/**
+ * Test Case 3 – Wi-Fi connect / disconnect with data ping.
+ * Shared by the slave (main app) and the Master app.
+ */
+@Serializable
+data class CdConfig(
+    /** Step 2: how long Wi-Fi stays OFF in each iteration. */
+    val offSeconds: Int = 10,
+    /** Number of iterations; 0 = run until stopped. */
+    val iterations: Int = 10,
+    /** Pause after an iteration before the next Wi-Fi OFF. */
+    val gapSeconds: Int = 5,
+    /** Step 3: max wait for auto-reconnect to the previous SSID after Wi-Fi ON. */
+    val connectTimeoutSec: Int = 60,
+    /** Step 4: max wait for IPv4 / IPv6 after association. */
+    val ipTimeoutSec: Int = 30,
+    /** Step 5: echo requests per family. */
+    val pingCount: Int = 5,
+    val pingTimeoutMs: Int = 2000,
+    val pingIntervalMs: Int = 500,
+    val ipv4Target: String = "8.8.8.8",
+    val ipv6Target: String = "2001:4860:4860::8888",
+    /** When false a missing IPv6 is only a warning. */
+    val requireIpv6: Boolean = true,
+    /** Master only: delay before the first iteration (lets the master stagger devices). */
+    val startDelaySec: Int = 0,
+) {
+    fun sanitized(): CdConfig = copy(
+        offSeconds = offSeconds.coerceIn(1, 3600),
+        iterations = iterations.coerceIn(0, 100_000),
+        gapSeconds = gapSeconds.coerceIn(0, 3600),
+        connectTimeoutSec = connectTimeoutSec.coerceIn(5, 600),
+        ipTimeoutSec = ipTimeoutSec.coerceIn(3, 600),
+        pingCount = pingCount.coerceIn(1, 100),
+        pingTimeoutMs = pingTimeoutMs.coerceIn(200, 10_000),
+        pingIntervalMs = pingIntervalMs.coerceIn(100, 5_000),
+        ipv4Target = ipv4Target.trim().ifBlank { "8.8.8.8" },
+        ipv6Target = ipv6Target.trim().ifBlank { "2001:4860:4860::8888" },
+        startDelaySec = startDelaySec.coerceIn(0, 86_400),
+    )
+
+    fun describe(): String =
+        "OFF ${offSeconds}s · ${if (iterations == 0) "∞" else iterations.toString()} iter · gap ${gapSeconds}s · " +
+            "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · ping ×$pingCount ($ipv4Target / $ipv6Target)" +
+            (if (requireIpv6) "" else " · IPv6 optional")
+}
+
+/** Snapshot of the Wi-Fi link (Step 1 + after every reconnect). */
+@Serializable
+data class WifiBrief(
+    val wifiEnabled: Boolean = false,
+    val connected: Boolean = false,
+    val ssid: String = "",
+    val bssid: String = "",
+    val band: String = "",
+    val frequencyMhz: Int = 0,
+    val channel: Int = 0,
+    val rssi: Int = 0,
+    val linkMbps: Int = 0,
+    val txMbps: Int = 0,
+    val rxMbps: Int = 0,
+    val standard: String = "",
+    val clientMac: String = "",
+    val ipv4: String = "",
+    val ipv6: List<String> = emptyList(),
+    val gateway: String = "",
+    val dns: List<String> = emptyList(),
+    val validated: Boolean = false,
+)
+
+@Serializable
+data class PingStats(
+    val target: String = "",
+    val sent: Int = 0,
+    val received: Int = 0,
+    val lossPct: Double = 100.0,
+    val minMs: Double? = null,
+    val avgMs: Double? = null,
+    val maxMs: Double? = null,
+    /** Time from the first echo request to the first echo reply. */
+    val firstReplyMs: Long? = null,
+    /** Wall-clock time of the whole ping step. */
+    val totalMs: Long = 0,
+    val method: String = "",
+    val error: String = "",
+    val reason: String = "",
+    val rtts: List<Double> = emptyList(),
+) {
+    val ok: Boolean get() = received > 0
+
+    companion object {
+        fun from(target: String, method: String, rtts: List<Double?>, firstReplyMs: Long?, totalMs: Long, error: String = ""): PingStats {
+            val got = rtts.filterNotNull()
+            return PingStats(
+                target = target,
+                sent = rtts.size,
+                received = got.size,
+                lossPct = if (rtts.isEmpty()) 100.0 else round1((rtts.size - got.size) * 100.0 / rtts.size),
+                minMs = got.minOrNull()?.let { round1(it) },
+                avgMs = if (got.isEmpty()) null else round1(got.average()),
+                maxMs = got.maxOrNull()?.let { round1(it) },
+                firstReplyMs = firstReplyMs,
+                totalMs = totalMs,
+                method = method,
+                error = error,
+                rtts = got.map { round1(it) },
+            )
+        }
+    }
+}
+
+@Serializable
+enum class CdStage(val label: String) {
+    NONE("—"),
+    WIFI_OFF("Wi-Fi OFF"),
+    WIFI_ON("Wi-Fi ON"),
+    CONNECT("Auto-connect"),
+    IPV4("IPv4"),
+    IPV6("IPv6"),
+    PING4("Ping IPv4"),
+    PING6("Ping IPv6"),
+    ABORTED("Aborted"),
+}
+
+@Serializable
+data class TimelineEvent(val tMs: Long, val event: String)
+
+@Serializable
+data class CdIteration(
+    val index: Int,
+    val startedAt: Long,
+    val passed: Boolean = false,
+    val failStage: CdStage = CdStage.NONE,
+    val reason: String = "",
+    val warnings: List<String> = emptyList(),
+    /** OFF command → radio reported DISABLED. */
+    val offConfirmMs: Long? = null,
+    val offHeldMs: Long = 0,
+    /** ON command → radio reported ENABLED. */
+    val radioOnMs: Long? = null,
+    /** Step 3: ON command → associated (supplicant COMPLETED) with the previous SSID = client auto-connect time. */
+    val connectMs: Long? = null,
+    /** Step 4: ON command → IPv4 assigned; and measured from association. */
+    val ipv4Ms: Long? = null,
+    val ipv4AfterAssocMs: Long? = null,
+    val ipv6Ms: Long? = null,
+    val ipv6AfterAssocMs: Long? = null,
+    /** ON command → Android marked the network VALIDATED (internet reachable). */
+    val validatedMs: Long? = null,
+    val link: WifiBrief = WifiBrief(),
+    val dhcpServer: String = "",
+    val leaseSec: Int = 0,
+    val ping4: PingStats? = null,
+    val ping6: PingStats? = null,
+    val timeline: List<TimelineEvent> = emptyList(),
+    val endedAt: Long = 0,
+)
+
+@Serializable
+data class CdRun(
+    val runId: String,
+    val deviceId: String,
+    val deviceName: String,
+    val deviceModel: String = "",
+    val android: String = "",
+    val firmware: String = "",
+    val tester: String = "",
+    /** "Standalone" or "Master: <name>". */
+    val source: String = "Standalone",
+    val config: CdConfig = CdConfig(),
+    val baseline: WifiBrief = WifiBrief(),
+    val iterations: List<CdIteration> = emptyList(),
+    val startedAt: Long = 0,
+    val endedAt: Long = 0,
+    val stoppedReason: String = "",
+    val synced: Boolean = false,
+)
+
+@Serializable
+data class CdSummary(
+    val done: Int = 0,
+    val passed: Int = 0,
+    val failed: Int = 0,
+    val successPct: Double = 0.0,
+    val avgConnectMs: Long? = null,
+    val minConnectMs: Long? = null,
+    val maxConnectMs: Long? = null,
+    val avgIpv4Ms: Long? = null,
+    val avgIpv6Ms: Long? = null,
+    val avgPing4Ms: Double? = null,
+    val avgPing6Ms: Double? = null,
+    val ping4LossPct: Double? = null,
+    val ping6LossPct: Double? = null,
+    val topReason: String = "",
+    val failByStage: Map<String, Int> = emptyMap(),
+)
+
+fun List<CdIteration>.summary(): CdSummary {
+    if (isEmpty()) return CdSummary()
+    val pass = count { it.passed }
+    val conn = mapNotNull { it.connectMs }
+    val v4 = mapNotNull { it.ipv4Ms }
+    val v6 = mapNotNull { it.ipv6Ms }
+    val p4 = mapNotNull { it.ping4 }
+    val p6 = mapNotNull { it.ping6 }
+    fun lossOf(l: List<PingStats>): Double? {
+        val sent = l.sumOf { it.sent }
+        return if (sent == 0) null else round1((sent - l.sumOf { it.received }) * 100.0 / sent)
+    }
+    val reasons = filter { !it.passed && it.reason.isNotBlank() }.groupingBy { it.reason }.eachCount()
+    return CdSummary(
+        done = size,
+        passed = pass,
+        failed = size - pass,
+        successPct = round1(pass * 100.0 / size),
+        avgConnectMs = conn.takeIf { it.isNotEmpty() }?.average()?.roundToLong(),
+        minConnectMs = conn.minOrNull(),
+        maxConnectMs = conn.maxOrNull(),
+        avgIpv4Ms = v4.takeIf { it.isNotEmpty() }?.average()?.roundToLong(),
+        avgIpv6Ms = v6.takeIf { it.isNotEmpty() }?.average()?.roundToLong(),
+        avgPing4Ms = p4.mapNotNull { it.avgMs }.takeIf { it.isNotEmpty() }?.average()?.let { round1(it) },
+        avgPing6Ms = p6.mapNotNull { it.avgMs }.takeIf { it.isNotEmpty() }?.average()?.let { round1(it) },
+        ping4LossPct = lossOf(p4),
+        ping6LossPct = lossOf(p6),
+        topReason = reasons.maxByOrNull { it.value }?.let { "${it.key} (×${it.value})" } ?: "",
+        failByStage = filter { !it.passed }.groupingBy { it.failStage.label }.eachCount(),
+    )
+}
+
+fun CdRun.summary(): CdSummary = iterations.summary()
+
+internal fun round1(v: Double): Double = kotlin.math.round(v * 10) / 10.0
