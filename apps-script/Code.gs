@@ -28,20 +28,24 @@ var SHEETS = {
   REGISTRY: 'ONT_Registry',
   HISTORY: 'ONT_History',
   USERS: 'Users',
-  LOG: 'Sync_Log'
+  LOG: 'Sync_Log',
+  CD_RUNS: 'CD_Runs',
+  CD_ITER: 'CD_Iterations'
 };
 
 var SESSION_HEADERS = [
   'Session ID', 'Test Date', 'ONT Model', 'ONT Firmware', 'WiFi Tech', 'Channel', 'Freq (MHz)', 'Ch Width (MHz)',
   'WiFi Standard', 'SSID', 'BSSID', 'ONT Serial', 'Site / Location', 'Tester', 'Phone Model', 'Phone Firmware',
   'Test Start', 'Test End', 'Points', 'Avg RSSI (dBm)', 'Min RSSI', 'Max RSSI', 'Coverage ≥-67 (%)', 'Coverage ≥-75 (%)',
-  'Path-loss n', 'Wall loss (dB)', 'Verdict', 'Heatmap', 'Drive Folder', 'Raw JSON', 'Synced At', 'Notes'
+  'Path-loss n', 'Wall loss (dB)', 'Verdict', 'Heatmap', 'Drive Folder', 'Raw JSON', 'Synced At', 'Notes',
+  'Avg DL (Mbps)', 'Avg UL (Mbps)', 'Throughput server', 'DL Heatmap', 'UL Heatmap'
 ];
 
 var READING_HEADERS = [
   'Session ID', 'ONT Model', 'ONT Firmware', 'WiFi Tech', 'Test Date', 'Point', 'X (norm)', 'Y (norm)',
   'Avg RSSI', 'Min', 'Max', 'Median', 'Std Dev', 'Samples', 'Quality', 'Avg Link (Mbps)', 'Channel', 'Freq (MHz)',
-  'BSSID', 'Roamed', 'Captured At', 'Cell RAT', 'Cell PCI', 'Cell RSRP', 'Cell RSRQ', 'Cell SINR'
+  'BSSID', 'Roamed', 'Captured At', 'Cell RAT', 'Cell PCI', 'Cell RSRP', 'Cell RSRQ', 'Cell SINR',
+  'DL (Mbps)', 'UL (Mbps)', 'Throughput error'
 ];
 
 var REGISTRY_HEADERS = [
@@ -51,6 +55,24 @@ var REGISTRY_HEADERS = [
 
 var USER_HEADERS = ['User ID', 'Password', 'Role (admin/tester)', 'Active (TRUE/FALSE)', 'Notes'];
 var LOG_HEADERS = ['Timestamp', 'Action', 'Session ID', 'Tester', 'Result', 'Message'];
+
+// Test Case 3 – Wi-Fi connect / disconnect (one row per device run, one row per iteration)
+var CD_RUN_HEADERS = [
+  'Run ID', 'Device ID', 'Device', 'Model', 'Android', 'Phone firmware', 'Tester', 'Source', 'SSID', 'Band', 'Channel',
+  'BSSID', 'Client MAC', 'Baseline RSSI', 'Start', 'End', 'Planned', 'Done', 'Pass', 'Fail', 'Success %',
+  'Avg auto-connect (ms)', 'Min auto-connect (ms)', 'Max auto-connect (ms)', 'Avg IPv4 (ms)', 'Avg IPv6 (ms)',
+  'Avg ping4 (ms)', 'Avg ping6 (ms)', 'Ping4 loss %', 'Ping6 loss %', 'Most common failure', 'Config', 'Status', 'Raw JSON', 'Synced At'
+];
+// must match CdExport.ITERATION_HEADERS in the Android protocol module (the app also sends them)
+var CD_ITER_HEADERS = [
+  'Device', 'Device ID', 'Model', 'Run ID', 'Source', 'Iteration', 'Started', 'Result', 'Fail stage', 'Reason', 'Warnings',
+  'OFF confirm (ms)', 'OFF held (s)', 'Radio ON (ms)', 'Auto-connect (ms)', 'IPv4 (ms from ON)', 'IPv4 (ms after assoc)',
+  'IPv6 (ms from ON)', 'IPv6 (ms after assoc)', 'Validated (ms)', 'SSID', 'BSSID', 'Band', 'Channel', 'RSSI', 'Link (Mbps)',
+  'Client MAC', 'IPv4', 'IPv6 (global)', 'Gateway', 'DNS', 'DHCP server', 'Lease (s)',
+  'Ping4 target', 'Ping4 sent', 'Ping4 recv', 'Ping4 loss %', 'Ping4 min', 'Ping4 avg', 'Ping4 max', 'Ping4 first reply (ms)', 'Ping4 total (ms)', 'Ping4 reason',
+  'Ping6 target', 'Ping6 sent', 'Ping6 recv', 'Ping6 loss %', 'Ping6 min', 'Ping6 avg', 'Ping6 max', 'Ping6 first reply (ms)', 'Ping6 total (ms)', 'Ping6 reason',
+  'Timeline'
+];
 
 // ===== entry points ===========================================================
 
@@ -76,6 +98,8 @@ function doPost(e) {
         return json_({ ok: true, users: listUsers_() });
       case 'sync':
         return json_(syncSession_(body));
+      case 'sync_cd':
+        return json_(syncCd_(body));
       default:
         return json_({ ok: false, message: 'Unknown action ' + body.action });
     }
@@ -123,6 +147,16 @@ function syncSession_(b) {
       rawFile = folder.createFile(Utilities.newBlob(b.rawJson, 'application/json', heatName + '_raw.json'));
       rawFile.setDescription(b.sessionId);
     }
+    // Test Case 2 – throughput heatmaps
+    var dlFile = null, ulFile = null;
+    if (b.heatmapDlJpeg) {
+      dlFile = folder.createFile(Utilities.newBlob(Utilities.base64Decode(b.heatmapDlJpeg), 'image/jpeg', heatName + '_DL.jpg'));
+      dlFile.setDescription(b.sessionId);
+    }
+    if (b.heatmapUlJpeg) {
+      ulFile = folder.createFile(Utilities.newBlob(Utilities.base64Decode(b.heatmapUlJpeg), 'image/jpeg', heatName + '_UL.jpg'));
+      ulFile.setDescription(b.sessionId);
+    }
 
     // ---------- Test_Sessions (upsert by Session ID)
     var sh = sheet_(SHEETS.SESSIONS);
@@ -135,7 +169,10 @@ function syncSession_(b) {
       heatFile ? '=HYPERLINK("' + heatFile.getUrl() + '","' + heatName + '.jpg")' : '',
       '=HYPERLINK("' + folder.getUrl() + '","Open folder")',
       rawFile ? '=HYPERLINK("' + rawFile.getUrl() + '","raw.json")' : '',
-      new Date(), s.notes || ''
+      new Date(), s.notes || '',
+      num_(s.avgDlMbps), num_(s.avgUlMbps), s.tputServer || '',
+      dlFile ? '=HYPERLINK("' + dlFile.getUrl() + '","' + heatName + '_DL.jpg")' : '',
+      ulFile ? '=HYPERLINK("' + ulFile.getUrl() + '","' + heatName + '_UL.jpg")' : ''
     ];
     var existing = findRow_(sh, 1, b.sessionId);
     if (existing > 0) sh.getRange(existing, 1, 1, row.length).setValues([row]);
@@ -149,7 +186,8 @@ function syncSession_(b) {
         b.sessionId, s.ontModel, s.ontFirmware, s.wifiTech, testStart ? dateOnly_(testStart) : '', num_(r.point),
         num_(r.x), num_(r.y), num_(r.avg), num_(r.min), num_(r.max), num_(r.median), num_(r.std), num_(r.samples),
         r.quality, num_(r.linkMbps), num_(r.channel), num_(r.freq), r.bssid, r.roamed ? 'YES' : '', parseTs_(r.time) || r.time,
-        r.cellRat, r.cellPci, r.cellRsrp, r.cellRsrq, r.cellSinr
+        r.cellRat, r.cellPci, r.cellRsrp, r.cellRsrq, r.cellSinr,
+        num_(r.dlMbps), num_(r.ulMbps), r.tputError || ''
       ];
     });
     if (readings.length) rs.getRange(rs.getLastRow() + 1, 1, readings.length, READING_HEADERS.length).setValues(readings);
@@ -170,6 +208,87 @@ function syncSession_(b) {
     };
   } finally {
     lock.releaseLock();
+  }
+}
+
+// ===== Test Case 3 sync ======================================================
+
+function syncCd_(b) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var r = b.run || {};
+    var tz = Session.getScriptTimeZone();
+    var start = parseTs_(r.start);
+
+    // raw JSON → Drive / ONT_WiFi_Heatmaps / ConnectDisconnect / <date>
+    var day = Utilities.formatDate(start || new Date(), tz, 'yyyy-MM-dd');
+    var folder = child_(child_(rootFolder_(), 'ConnectDisconnect'), day);
+    var tag = r.runId + '|' + r.deviceId;
+    trashPrevious_(folder, tag);
+    var raw = null;
+    if (b.rawJson) {
+      raw = folder.createFile(Utilities.newBlob(b.rawJson, 'application/json', safeName_(r.deviceName) + '_' + safeName_(r.runId) + '.json'));
+      raw.setDescription(tag);
+    }
+
+    // CD_Runs (upsert by Run ID + Device ID)
+    var sh = sheet_(SHEETS.CD_RUNS);
+    var row = [
+      r.runId, r.deviceId, r.deviceName, r.deviceModel, r.android, r.firmware, r.tester, r.source, r.ssid, r.band, num_(r.channel),
+      r.bssid, r.clientMac, num_(r.baselineRssi), start || r.start, parseTs_(r.end) || r.end, num_(r.planned), num_(r.done),
+      num_(r.passed), num_(r.failed), num_(r.successPct), num_(r.avgConnectMs), num_(r.minConnectMs), num_(r.maxConnectMs),
+      num_(r.avgIpv4Ms), num_(r.avgIpv6Ms), num_(r.avgPing4Ms), num_(r.avgPing6Ms), num_(r.ping4LossPct), num_(r.ping6LossPct),
+      r.topReason || '', r.config || '', r.stoppedReason || '',
+      raw ? '=HYPERLINK("' + raw.getUrl() + '","raw.json")' : '', new Date()
+    ];
+    var at = findRow2_(sh, r.runId, r.deviceId);
+    if (at > 0) sh.getRange(at, 1, 1, row.length).setValues([row]);
+    else sh.appendRow(row);
+
+    // CD_Iterations (replace rows of this device run)
+    var it = sheet_(SHEETS.CD_ITER);
+    var headers = b.headers && b.headers.length ? b.headers : CD_ITER_HEADERS;
+    if (it.getLastColumn() < headers.length || String(it.getRange(1, 1).getValue()) !== String(headers[0])) {
+      ensureCols_(it, headers.length);
+      it.getRange(1, 1, 1, headers.length).setValues([headers]);
+    }
+    deleteRowsWhere2_(it, 4, r.runId, 2, r.deviceId);
+    var rows = (b.rows || []).map(function (x) {
+      return x.map(function (v, i) {
+        if (v === null || v === undefined) return '';
+        if (headers[i] === 'Started') return parseTs_(v) || v;
+        return v;
+      });
+    });
+    if (rows.length) it.getRange(it.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
+
+    log_('sync_cd', r.runId, r.deviceName, 'OK', rows.length + ' iterations · ' + r.successPct + '% pass');
+    return { ok: true, message: 'Saved ' + rows.length + ' iterations for ' + r.deviceName, rawUrl: raw ? raw.getUrl() : '' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function findRow2_(sh, v1, v2) {
+  var last = sh.getLastRow();
+  if (last < 2) return -1;
+  var vals = sh.getRange(2, 1, last - 1, 2).getValues();
+  for (var i = 0; i < vals.length; i++) if (String(vals[i][0]) === String(v1) && String(vals[i][1]) === String(v2)) return i + 2;
+  return -1;
+}
+
+function deleteRowsWhere2_(sh, colA, valA, colB, valB) {
+  var last = sh.getLastRow();
+  if (last < 2) return;
+  var a = sh.getRange(2, colA, last - 1, 1).getValues();
+  var b = sh.getRange(2, colB, last - 1, 1).getValues();
+  for (var i = a.length - 1; i >= 0; i--) {
+    if (String(a[i][0]) === String(valA) && String(b[i][0]) === String(valB)) {
+      var end = i;
+      while (i - 1 >= 0 && String(a[i - 1][0]) === String(valA) && String(b[i - 1][0]) === String(valB)) i--;
+      sh.deleteRows(i + 2, end - i + 1);
+    }
   }
 }
 
@@ -221,7 +340,7 @@ function hash_(id, pw) {
 
 function ensureSetup_(force) {
   var props = PropertiesService.getScriptProperties();
-  if (!force && props.getProperty('SETUP_V') === '2') return;
+  if (!force && props.getProperty('SETUP_V') === '3') return;
   var ss = ss_();
 
   var sessions = makeSheet_(SHEETS.SESSIONS, SESSION_HEADERS, '#1E3A8A');
@@ -229,6 +348,22 @@ function ensureSetup_(force) {
   var registry = makeSheet_(SHEETS.REGISTRY, REGISTRY_HEADERS, '#065F46');
   var users = makeSheet_(SHEETS.USERS, USER_HEADERS, '#7C2D12');
   makeSheet_(SHEETS.LOG, LOG_HEADERS, '#374151');
+  var cdRuns = makeSheet_(SHEETS.CD_RUNS, CD_RUN_HEADERS, '#92400E');
+  var cdIter = makeSheet_(SHEETS.CD_ITER, CD_ITER_HEADERS, '#B45309');
+  cdRuns.getRange('O2:P').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  cdRuns.getRange('AI2:AI').setNumberFormat('yyyy-mm-dd hh:mm');
+  cdIter.getRange('G2:G').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  cdRuns.setConditionalFormatRules([
+    SpreadsheetApp.newConditionalFormatRule().whenNumberGreaterThanOrEqualTo(95).setBackground('#D1FAE5').setRanges([cdRuns.getRange('U2:U')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenNumberLessThan(80).setBackground('#FEE2E2').setRanges([cdRuns.getRange('U2:U')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenNumberBetween(80, 95).setBackground('#FEF3C7').setRanges([cdRuns.getRange('U2:U')]).build()
+  ]);
+  cdIter.setConditionalFormatRules([
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('PASS').setBackground('#D1FAE5').setFontColor('#065F46').setRanges([cdIter.getRange('H2:H')]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('FAIL').setBackground('#FEE2E2').setFontColor('#991B1B').setRanges([cdIter.getRange('H2:H')]).build()
+  ]);
+  cdIter.setColumnWidth(10, 360);
+  cdIter.setColumnWidth(CD_ITER_HEADERS.length, 480);
 
   if (users.getLastRow() < 2) {
     users.appendRow(['admin', 'admin@123', 'admin', true, 'Change this password, then Settings → Pull users in the app']);
@@ -257,20 +392,23 @@ function ensureSetup_(force) {
     SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('PASS').setBackground('#D1FAE5').setRanges([registry.getRange('K2:K')]).build(),
     SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo('FAIL').setBackground('#FEE2E2').setRanges([registry.getRange('K2:K')]).build()
   ]);
-  if (!sessions.getFilter()) sessions.getRange(1, 1, Math.max(2, sessions.getMaxRows()), SESSION_HEADERS.length).createFilter();
-  if (!readings.getFilter()) readings.getRange(1, 1, Math.max(2, readings.getMaxRows()), READING_HEADERS.length).createFilter();
+  [[sessions, SESSION_HEADERS], [readings, READING_HEADERS], [cdRuns, CD_RUN_HEADERS], [cdIter, CD_ITER_HEADERS]].forEach(function (p) {
+    var f = p[0].getFilter();
+    if (f && f.getRange().getNumColumns() < p[1].length) { f.remove(); f = null; }
+    if (!f) p[0].getRange(1, 1, Math.max(2, p[0].getMaxRows()), p[1].length).createFilter();
+  });
 
   buildDashboard_();
   buildHistory_();
   rootFolder_();
 
   // tab order
-  [SHEETS.DASH, SHEETS.SESSIONS, SHEETS.HISTORY, SHEETS.REGISTRY, SHEETS.READINGS, SHEETS.USERS, SHEETS.LOG]
+  [SHEETS.DASH, SHEETS.SESSIONS, SHEETS.HISTORY, SHEETS.REGISTRY, SHEETS.READINGS, SHEETS.CD_RUNS, SHEETS.CD_ITER, SHEETS.USERS, SHEETS.LOG]
     .forEach(function (n, i) { var sh = ss.getSheetByName(n); if (sh) { ss.setActiveSheet(sh); ss.moveActiveSheet(i + 1); } });
   var def = ss.getSheetByName('Sheet1');
   if (def && def.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(def);
 
-  props.setProperty('SETUP_V', '2');
+  props.setProperty('SETUP_V', '3');
 }
 
 function makeSheet_(name, headers, color) {
@@ -322,7 +460,11 @@ function buildDashboard_() {
     ['Avg coverage ≥ −67 dBm (%)', '=IFERROR(ROUND(AVERAGE(' + S + '!' + col_(SESSION_HEADERS, 'Coverage ≥-67 (%)') + '2:' + col_(SESSION_HEADERS, 'Coverage ≥-67 (%)') + '),1),0)'],
     ['PASS / MARGINAL / FAIL', '=COUNTIF(' + S + '!AA2:AA,"PASS")&" / "&COUNTIF(' + S + '!AA2:AA,"MARGINAL")&" / "&COUNTIF(' + S + '!AA2:AA,"FAIL")'],
     ['RSSI readings stored', '=COUNTA(' + SHEETS.READINGS + '!A2:A)'],
-    ['Last sync', '=IFERROR(TEXT(MAX(' + S + '!AE2:AE),"yyyy-mm-dd hh:mm"),"—")']
+    ['Last sync', '=IFERROR(TEXT(MAX(' + S + '!AE2:AE),"yyyy-mm-dd hh:mm"),"—")'],
+    ['Avg download / upload (Mbps)', '=IFERROR(ROUND(AVERAGE(' + S + '!AG2:AG),0),"—")&" / "&IFERROR(ROUND(AVERAGE(' + S + '!AH2:AH),0),"—")'],
+    ['Connect-disconnect runs (devices)', '=COUNTA(' + SHEETS.CD_RUNS + '!A2:A)'],
+    ['Connect-disconnect iterations · pass %', '=COUNTA(' + SHEETS.CD_ITER + '!A2:A)&" · "&IFERROR(ROUND(COUNTIF(' + SHEETS.CD_ITER + '!H2:H,"PASS")/COUNTA(' + SHEETS.CD_ITER + '!H2:H)*100,1),0)&"%"'],
+    ['Avg auto-connect (ms)', '=IFERROR(ROUND(AVERAGE(' + SHEETS.CD_ITER + '!O2:O),0),"—")']
   ];
   sh.getRange(4, 1, kpi.length, 2).setValues(kpi);
   sh.getRange(4, 1, kpi.length, 1).setFontColor('#374151');
@@ -330,20 +472,20 @@ function buildDashboard_() {
 
   // per ONT build summary via QUERY
   var c = function (n) { return col_(SESSION_HEADERS, n); };
-  sh.getRange('A12').setValue('Per ONT build (latest first)').setFontWeight('bold').setFontSize(13);
+  sh.getRange('A17').setValue('Per ONT build (latest first)').setFontWeight('bold').setFontSize(13);
   var q = '=IFERROR(QUERY(' + S + '!A1:' + last + ', "select ' + c('ONT Model') + ', ' + c('ONT Firmware') + ', ' + c('WiFi Tech') +
     ', count(' + c('Session ID') + '), avg(' + c('Avg RSSI (dBm)') + '), avg(' + c('Coverage ≥-67 (%)') + '), max(' + c('Test Start') +
     ') where ' + c('Session ID') + ' is not null group by ' + c('ONT Model') + ', ' + c('ONT Firmware') + ', ' + c('WiFi Tech') +
     ' order by max(' + c('Test Start') + ') desc label count(' + c('Session ID') + ') \'Tests\', avg(' + c('Avg RSSI (dBm)') +
     ') \'Avg RSSI\', avg(' + c('Coverage ≥-67 (%)') + ') \'Avg coverage %\', max(' + c('Test Start') + ') \'Last test\'", 1),"No data yet")';
-  sh.getRange('A13').setFormula(q);
-  sh.getRange('A13:G13').setFontWeight('bold').setBackground('#E0E7FF');
+  sh.getRange('A18').setFormula(q);
+  sh.getRange('A18:G18').setFontWeight('bold').setBackground('#E0E7FF');
 
-  sh.getRange('I12').setValue('Latest 10 heatmaps').setFontWeight('bold').setFontSize(13);
-  sh.getRange('I13').setFormula('=IFERROR(QUERY(' + S + '!A1:' + last + ', "select ' + c('Test Start') + ', ' + c('ONT Model') + ', ' + c('ONT Firmware') +
+  sh.getRange('I17').setValue('Latest 10 heatmaps').setFontWeight('bold').setFontSize(13);
+  sh.getRange('I18').setFormula('=IFERROR(QUERY(' + S + '!A1:' + last + ', "select ' + c('Test Start') + ', ' + c('ONT Model') + ', ' + c('ONT Firmware') +
     ', ' + c('WiFi Tech') + ', ' + c('Coverage ≥-67 (%)') + ', ' + c('Verdict') + ', ' + c('Tester') + ' where ' + c('Session ID') +
     ' is not null order by ' + c('Test Start') + ' desc limit 10", 1),"No data yet")');
-  sh.getRange('I13:O13').setFontWeight('bold').setBackground('#E0E7FF');
+  sh.getRange('I18:O18').setFontWeight('bold').setBackground('#E0E7FF');
   sh.setColumnWidth(1, 260);
   sh.setColumnWidths(2, 14, 120);
   sh.setFrozenRows(2);

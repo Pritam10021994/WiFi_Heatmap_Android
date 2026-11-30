@@ -1,18 +1,27 @@
-# ONT WiFi Heatmap (Android)
+# ONT WiFi Heatmap + Master (Android)
 
-Walk-test app that draws **2.4 GHz / 5 GHz Wi-Fi coverage heatmaps of an ONT** on a home layout,
-reads **lower-layer Wi-Fi and cellular radio info**, and syncs results to **Google Sheets + Drive**.
-Built for Marquis Technologies' ONT / Wi-Fi validation workflow.
+Two Android apps for Marquis Technologies' ONT Wi-Fi validation:
 
-![Sample heatmap](docs/sample-heatmap.jpg)
+| App | Install on | Test cases |
+|---|---|---|
+| **ONT WiFi Heatmap** (tester / slave) | every test phone, Android 10+ | **TC1** RSSI coverage heatmap · **TC2** throughput at every point · **TC3** Wi-Fi connect–disconnect with IPv4/IPv6 ping |
+| **ONT WiFi Master** (controller) | one phone/tablet on the same ONT | Drives TC3 on **5–10 slave phones**: timers, start/stop, Wi-Fi OFF→ON, live status, aggregated results, CSV + Google Sheet |
+
+Results go to **Google Sheets + Drive** through one Apps Script backend.
+
+| RSSI heatmap (TC1) | Download-throughput heatmap (TC2) |
+|---|---|
+| ![RSSI](docs/sample-heatmap.jpg) | ![Throughput](docs/sample-throughput-heatmap.jpg) |
 
 ## Download
-**[⬇ ONT-WiFi-Heatmap.apk (latest build)](https://github.com/Pritam10021994/WiFi_Heatmap_Android/releases/download/latest/ONT-WiFi-Heatmap.apk)** —
-runs on any phone with **Android 10 (API 29) or newer**. Every push to `main` rebuilds it via GitHub Actions.
+* **[⬇ ONT-WiFi-Heatmap.apk](https://github.com/Pritam10021994/WiFi_Heatmap_Android/releases/download/latest/ONT-WiFi-Heatmap.apk)** – tester/slave app
+* **[⬇ ONT-WiFi-Master.apk](https://github.com/Pritam10021994/WiFi_Heatmap_Android/releases/download/latest/ONT-WiFi-Master.apk)** – controller app
+* **[tools/wifi_test_server.py](tools/wifi_test_server.py)** – optional throughput server for a PC wired to the ONT
 
-First login: **`admin` / `admin@123`** (change it in Settings → Users).
+Every push to `main` rebuilds both APKs via GitHub Actions (same signing key, so updates install over the old version).
+First login in the tester app: **`admin` / `admin@123`** (change it in Settings → Users).
 
-## Test flow
+## Test Case 1 + 2 – coverage survey (RSSI + throughput)
 
 | # | Screen | What happens |
 |---|---|---|
@@ -22,37 +31,96 @@ First login: **`admin` / `admin@123`** (change it in Settings → Users).
 | 4 | **Place ONT** | Tap a wall/corner — it **snaps to the nearest detected corner or wall** and becomes the Wi-Fi radiating reference point. |
 | 5 | **Measurement points** | Tap to drop **1–50 points** (drag to move, pinch to zoom) or **Auto-place N** points spread across the rooms as a serpentine walking route. |
 | 6 | **Survey** | Walk to the highlighted point → **Capture** samples RSSI at 1 Hz for **10–12 s** (configurable) with live countdown & sparkline; stores avg (mW-domain), min, max, median, σ, link rate, channel, BSSID (roaming flagged) and the serving cell. Auto-advances to the next point. Test **start time** stamped automatically. |
-| 7 | **Submit data & generate heatmap** | Stamps **completion time**, fits a physical model `RSSI = A − 10·n·log10(d) − W·walls` anchored at the ONT, corrects it with IDW of the residuals, and renders a NetSpot/Ekahau-style map (walls stay visible, grey outside coverage, walk route, dBm labels, ONT badge, colour legend). **Test details card in the lower-right corner.** Shows coverage % ≥ −67 / −75 dBm. |
-| 8 | **Export** | **JPG** heatmap, **CSV** (ONT details + point-by-point readings), **PDF** report (summary + heatmap + table) → saved to `Downloads/ONT_Heatmaps/`, or *Share* all three. |
-| 9 | **Sync to server** | Manual. Writes the session, every reading, phone model & firmware and ONT details to Google Sheet; saves the heatmap to Drive as **`<ont_model>_<ont_Firmware>_<WiFi_Tech>_Date.jpg`** plus layout and raw JSON. *Sync all* on Home pushes every pending survey. |
+| 6b | **Throughput (TC2)** | Right after the RSSI window the same point gets a **download + upload throughput test** (3–30 s each, 1–16 parallel TCP streams, first second excluded like `iperf3 -O`). Sockets are **bound to the Wi-Fi network**, so mobile data can never pollute the result. Server: **LAN** = Master app (found automatically) or `tools/wifi_test_server.py` on a wired PC → measures the ONT Wi-Fi link; **Internet** = speed.cloudflare.com → end-to-end through the ONT WAN. |
+| 7 | **Submit data & generate heatmap** | Stamps **completion time**, fits a physical model `RSSI = A − 10·n·log10(d) − W·walls` anchored at the ONT, corrects it with IDW of the residuals, and renders a NetSpot/Ekahau-style map (walls stay visible, grey outside coverage, walk route, dBm labels, ONT badge, colour legend). **Test details card in the lower-right corner.** Shows coverage % ≥ −67 / −75 dBm. When throughput was measured, **download and upload heatmaps** are rendered too (RSSI / ↓ / ↑ toggle). |
+| 8 | **Export** | **JPG** (current map: RSSI, `_DL` or `_UL`), **CSV** (ONT details + point-by-point RSSI and DL/UL Mbps), **PDF** report (summary + all heatmaps + table) → `Downloads/ONT_Heatmaps/`, or *Share* everything. |
+| 9 | **Sync to server** | Manual. Writes the session, every reading (incl. DL/UL), phone model & firmware and ONT details to Google Sheet; saves the heatmap to Drive as **`<ont_model>_<ont_Firmware>_<WiFi_Tech>_Date.jpg`** (+ `_DL.jpg`, `_UL.jpg`, layout and raw JSON). *Sync all* on Home pushes every pending survey. |
 
 Also included: **Radio monitor** — live Wi-Fi PHY/MAC (RSSI, freq/channel/width, standard, Tx/Rx PHY rate, BSSID), nearby APs, and cellular serving + neighbour cells (LTE RSRP/RSRQ/SINR/PCI/EARFCN/band, NR SS-RSRP/SS-RSRQ/SS-SINR/NR-ARFCN, WCDMA, GSM).
 
+## Test Case 3 – Wi-Fi connect–disconnect with data ping
+
+Home → **Connect–Disconnect test** (works standalone, or remotely from the Master app).
+
+| Step | What the app does | What is recorded |
+|---|---|---|
+| 1 | Shows the live connection | SSID, WLAN technology (2.4/5/6 GHz, channel, frequency, standard), AP BSSID, **client MAC as seen by the ONT**, link speed (Tx/Rx), RSSI, IPv4/gateway, IPv6, DNS, validated-internet flag |
+| 2 | **Start test** → Wi-Fi OFF for the editable time (default 10 s) | time to confirm OFF, time actually held OFF |
+| 3 | Wi-Fi ON → waits until Android auto-reconnects to the *same* SSID | radio-ON time, **client auto-connect time** (ON → association complete), full supplicant timeline |
+| 4 | Waits for addresses | **IPv4** and **global IPv6** time (from Wi-Fi ON and from association), gateway, DNS, DHCP server, lease, Android "validated" time |
+| 5 | Pings IPv4 (8.8.8.8) then IPv6 (2001:4860:4860::8888), bound to Wi-Fi | sent/received, loss %, min/avg/max RTT, **time to first reply**, total ping time |
+| ↻ | Repeats for N iterations (0 = until stopped) with a gap | PASS/FAIL per iteration + summary (success %, avg/min/max connect, avg IPv4/IPv6, ping) |
+
+Everything is editable: OFF time, iterations, gap, connect timeout, IP timeout, ping count, both targets, "IPv6 mandatory".
+Runs keep going in the background (foreground service + wake lock). Results: on-screen history, CSV/share, **Sync** → `CD_Runs` + `CD_Iterations` tabs.
+
+### Failure reasons (captured automatically)
+Each failed step gets a root-cause sentence built from the supplicant / NetworkInfo timeline, scan results, LinkProperties and ICMP errors, e.g.:
+
+* **Not connected:** SSID not found in scan (radio off / hidden / out of range / DFS) · 4-way handshake failed (wrong passphrase, WPA2/WPA3/PMF mismatch) · association rejected/timeout (client limit, MAC ACL, weak signal + scan RSSI) · 802.11 auth timeout · auto-joined a different saved network · SSID visible but Android did not try (auto-join off / below threshold) · radio did not turn on · airplane mode · Android refused the toggle.
+* **No IPv4:** DHCPv4 timeout (no OFFER/ACK – server off, pool exhausted, VLAN/MAC filter) · APIPA 169.254.x.x · no default gateway (option 3 missing) · link dropped during DHCP · DHCP NAK / IP conflict.
+* **No IPv6:** only link-local (no SLAAC prefix in RA – RA disabled, no WAN IPv6, or **DHCPv6-stateful only, which Android does not support**) · only ULA (no delegated prefix) · RA router-lifetime 0 (no default route).
+* **Ping:** network/host unreachable · no replies + Android reports no internet (WAN/PPPoE down) · ICMP filtered upstream · partial loss %.
+
+### Why the tester app targets Android API 28
+Since Android 10, `WifiManager.setWifiEnabled()` only works for apps whose **targetSdk ≤ 28** (or device-owner/system apps).
+The tester app therefore targets API 28 (it still runs on Android 10–15, internal distribution only). Rooted phones also fall
+back to `svc wifi`. Some OEM skins (e.g. MIUI) show their own "allow app to change Wi-Fi" prompt the first time — choose *Always allow*.
+
+## Master app – controlling 5–10 slave phones
+
+```
+           ONT (DUT)  ── Wi-Fi ──  slave 1..10  (ONT WiFi Heatmap app, slave mode ON)
+              │                          ▲   │  TCP 47877: hello / status / results
+          LAN / Wi-Fi                    │   ▼
+          Master phone  ── UDP 47878 beacon ──►  (auto-discovery)
+          (ONT WiFi Master)   TCP 5299 throughput server (TC2)
+```
+
+1. Install **ONT-WiFi-Master.apk** on one phone kept on the ONT network (it never toggles its own Wi-Fi). It starts a control server, a discovery beacon and a throughput server.
+2. On each slave: Connect–Disconnect screen → switch on **Controlled by Master app** (optionally set a device name / the Master IP).
+3. Master → **Timers** tab: OFF duration, iterations, gap, timeouts, ping targets, start delay, **stagger between devices** (0 = all phones drop Wi-Fi together to stress the ONT).
+4. Master → **Devices**: select phones (tap; long-press to rename/forget) → **Start**, **Stop**, **Wi-Fi OFF N s → ON**, **Identify** (vibrate + beep).
+5. Live per-device status (iteration, phase, RSSI, pass/fail, connect/IPv4/IPv6/ping averages, last failure reason).
+6. **Results** tab: per-device runs with every iteration, **CSV** export and **Sync** to the same Google Sheet.
+
+A slave is unreachable while its own Wi-Fi is OFF, so the Master sends the *whole plan*; each slave runs it autonomously, switches
+Wi-Fi back ON by itself, reconnects and uploads results it queued while offline. Commands for an offline slave are queued and delivered when it reconnects.
+
 ## Google Sheet / Drive setup
-See **[apps-script/README.md](apps-script/README.md)** — paste `Code.gs`, run `setup`, deploy as Web App, paste the URL in the app. The script builds a Dashboard, a master `Test_Sessions` index, `RSSI_Readings`, an `ONT_Registry` per model+firmware+band, an `ONT_History` lookup with dropdowns, `Users` (max 5) and a `Sync_Log`.
+See **[apps-script/README.md](apps-script/README.md)** — paste `Code.gs`, run `setup`, deploy as Web App, paste the URL in the app. The script builds a Dashboard, a master `Test_Sessions` index (now with avg DL/UL and links to the throughput heatmaps), `RSSI_Readings` (with DL/UL per point), an `ONT_Registry` per model+firmware+band, an `ONT_History` lookup with dropdowns, **`CD_Runs`** + **`CD_Iterations`** for Test Case 3, `Users` (max 5) and a `Sync_Log`.
+**Already deployed the first version?** Paste the new `Code.gs`, then *Deploy → Manage deployments → ✏ → Version: New version* (same URL). The new tabs/columns are created automatically on the next sync.
 
 ## Permissions (asked on first launch)
 * **Location (precise)** — Android only exposes SSID/BSSID, scan results and cell info with it. Keep Location **ON**.
 * **Phone state** — network type / cellular details.
-* **Nearby Wi-Fi devices** (Android 13+).
+* **Nearby Wi-Fi devices** (Android 13+), **storage** (Android 10 only, for exports).
+* Change Wi-Fi state, multicast (Master discovery), foreground service + wake lock (background tests) – granted at install.
 
 ## Build
 ```bash
-./gradlew assembleRelease        # → app/build/outputs/apk/release/app-release.apk
+./gradlew :protocol:test assembleRelease   # → app/…/app-release.apk + master/…/master-release.apk
 ```
-Kotlin 2.1 · Jetpack Compose (Material 3) · AGP 8.7 · minSdk 29 / targetSdk 35.
+Kotlin 2.1 · Jetpack Compose (Material 3) · AGP 8.7 · minSdk 29 · tester targetSdk 28 (see above) · master targetSdk 35.
 No Google Play Services, no OpenCV, no native code — everything is plain Kotlin + Android framework.
 
 ```
+protocol/      pure-Kotlin module shared by both apps (JVM unit-tested in CI):
+               CD models + summary, CdDiagnosis (failure reasons), control protocol (JSON lines),
+               discovery beacon, WTH1 throughput client/server, CSV + Sheet payloads
 app/src/main/java/com/marquis/wifiheatmap/
-  radio/       WifiReader (WifiInfo + NetworkCallback + scans), CellularReader, CaptureEngine
+  cd/          WifiLink (toggle, supplicant/IP state, MAC), Pinger (ICMP bound to Wi-Fi), CdEngine (TC3),
+               SlaveAgent (Master link), TestRuntime + TestService (background)
+  radio/       WifiReader, CellularReader, CaptureEngine, ThroughputRunner (TC2), MasterDiscovery
   floorplan/   FloorPlanAnalyzer (walls, corners, doors/gates, ONT snapping, auto-placement)
   heatmap/     HeatCore (path-loss fit + IDW field, palette), HeatmapRenderer (final image)
   export/      CSV / PDF / JPG to Downloads, share sheet
   sync/        SyncClient → Apps Script Web App
   data/        Models, JSON session store, 5-user store, settings
   ui/          Compose screens + zoomable FloorPlanCanvas
+master/        ONT WiFi Master app (MasterHub: control server + beacon + throughput server, Compose UI)
 apps-script/   Code.gs (Sheet + Drive backend) and setup guide
+tools/         wifi_test_server.py – WTH1 throughput server for a wired PC
 ```
 
 ## Notes & limits
@@ -60,3 +128,6 @@ apps-script/   Code.gs (Sheet + Drive backend) and setup guide
 * Wi-Fi scans are OS-throttled (4 per 2 min); the live RSSI used for capture is not affected.
 * Door/gate detection works best on clean architectural drawings (dark walls on light background). Photos of hand sketches work but may need the ONT/points placed manually.
 * The signing key in `keystore/` is for internal distribution only, so each CI build installs over the previous one.
+* Upgrading from v1.0: the tester app now targets API 28; Android installs it over v1.0 normally (same key).
+* Throughput over LAN measures the Wi-Fi hop only if the server is wired to the ONT; a Master phone on Wi-Fi adds its own Wi-Fi hop (fine for relative comparisons).
+* Mesh/extender setups: an iteration that reconnects to a different BSSID of the same SSID still passes, and the BSSID is recorded.
