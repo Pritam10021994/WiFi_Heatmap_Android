@@ -157,12 +157,14 @@ class ProtocolTest {
             val c = LineConnection.connect("127.0.0.1", port, readTimeoutMs = 1000)
             c.send(Hello("d", "n"))
             val t = Thread { repeat(10) { c.send(Status("d")); Thread.sleep(300) } }.apply { start() }
+            // 1 s read timeout, but heartbeats every 300 ms must keep the link open for ~2.5 s
             var beats = 0
-            val end = System.currentTimeMillis() + 2800
-            while (System.currentTimeMillis() < end) { if (c.read() is Heartbeat) beats++ else break }
-            t.join()
+            val end = System.currentTimeMillis() + 2500
+            var dropped = false
+            while (System.currentTimeMillis() < end) { if (c.read() is Heartbeat) beats++ else { dropped = true; break } }
+            assertTrue("link dropped early after $beats beats", !dropped)
             assertTrue("beats=$beats", beats >= 6)
-            assertTrue(!c.isClosed)
+            t.join()
             c.close()
         } finally {
             server.close()
