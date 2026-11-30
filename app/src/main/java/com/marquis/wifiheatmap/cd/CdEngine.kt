@@ -354,6 +354,10 @@ class CdEngine(
         }
 
         // ---------------- Step 5: ping IPv4 then IPv6, bound to the Wi-Fi network
+        if (link.network == null && (v4At != null || v6At != null)) {
+            setPhase("Waiting for Android to bring up the Wi-Fi network")
+            if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not bound to Wi-Fi"
+        }
         val net = link.network
         var ping4: PingStats? = null
         var ping6: PingStats? = null

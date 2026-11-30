@@ -193,6 +193,7 @@ class SlaveAgent(
     }
 
     private fun handle(c: LineConnection, m: Msg) {
+        if (m is com.marquis.wifitest.protocol.Heartbeat) return   // keep-alive from the Master
         when (m) {
             is CmdStart -> {
                 _ui.update { it.copy(lastCommand = "Start test (${m.config.describe()})") }

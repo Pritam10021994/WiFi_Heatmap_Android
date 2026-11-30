@@ -2,6 +2,8 @@ package com.marquis.wifimaster
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import com.marquis.wifitest.protocol.Ack
@@ -17,6 +19,7 @@ import com.marquis.wifitest.protocol.CmdStart
 import com.marquis.wifitest.protocol.CmdStop
 import com.marquis.wifitest.protocol.CmdWifiOff
 import com.marquis.wifitest.protocol.ControlServer
+import com.marquis.wifitest.protocol.Heartbeat
 import com.marquis.wifitest.protocol.Hello
 import com.marquis.wifitest.protocol.Msg
 import com.marquis.wifitest.protocol.Ports
@@ -138,6 +141,7 @@ class MasterHub private constructor(private val app: Context) {
             beacon = BeaconSender(
                 beacon = { Beacon(name = settings.name, port = Ports.CONTROL, tputPort = Ports.THROUGHPUT) },
                 targets = { broadcastAddresses() },
+                binder = { sock -> lanNetwork()?.let { n -> runCatching { n.bindSocket(sock) } } },
             ).also { it.start() }
             _info.value = HubInfo(true, localIp())
             log("Master started on ${localIp()}:${Ports.CONTROL}" + if (tput != null) " · throughput server :${Ports.THROUGHPUT}" else "")
@@ -161,16 +165,23 @@ class MasterHub private constructor(private val app: Context) {
 
     fun refreshInfo() { _info.update { it.copy(ip = localIp(), tputActive = tput?.activeStreams?.get() ?: 0) } }
 
+    /** The ONT LAN: Wi-Fi or Ethernet – never mobile data, even when the ONT has no internet. */
     @Suppress("DEPRECATION")
+    private fun lanNetwork(): Network? {
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        return cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }
+            ?: cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+    }
+
     fun localIp(): String {
         val cm = app.getSystemService(ConnectivityManager::class.java)
-        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return ""
+        val lp = lanNetwork()?.let { cm.getLinkProperties(it) } ?: return ""
         return lp.linkAddresses.map { it.address }.firstOrNull { it is Inet4Address }?.hostAddress ?: ""
     }
 
     private fun broadcastAddresses(): List<InetAddress> {
         val cm = app.getSystemService(ConnectivityManager::class.java)
-        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return emptyList()
+        val lp = lanNetwork()?.let { cm.getLinkProperties(it) } ?: return emptyList()
         return lp.linkAddresses.filter { it.address is Inet4Address }.mapNotNull { la ->
             val ip = la.address.address
             val prefix = la.prefixLength
@@ -185,8 +196,8 @@ class MasterHub private constructor(private val app: Context) {
 
     private val listener = object : ControlServer.Listener {
         override fun onHello(peer: ControlServer.Peer, hello: Hello) {
-            peers[hello.deviceId]?.takeIf { it !== peer }?.close()
-            peers[hello.deviceId] = peer
+            val old = peers.put(hello.deviceId, peer)
+            if (old != null && old !== peer) old.close()   // its onDisconnected sees a newer peer and is ignored
             val firstTime = _devices.value[hello.deviceId] == null
             _devices.update { m ->
                 val d = m[hello.deviceId] ?: Device(hello.deviceId)
@@ -206,8 +217,11 @@ class MasterHub private constructor(private val app: Context) {
         override fun onMessage(peer: ControlServer.Peer, msg: Msg) {
             val id = peer.deviceId ?: return
             when (msg) {
-                is Status -> _devices.update { m ->
-                    m[id]?.let { m + (id to it.copy(status = msg, online = true, lastSeen = System.currentTimeMillis())) } ?: m
+                is Status -> {
+                    _devices.update { m ->
+                        m[id]?.let { m + (id to it.copy(status = msg, online = true, lastSeen = System.currentTimeMillis())) } ?: m
+                    }
+                    peer.send(Heartbeat(System.currentTimeMillis()))   // keeps the slave's read timeout alive
                 }
                 is Ack -> {
                     _devices.update { m -> m[id]?.let { m + (id to it.copy(lastAck = "${msg.cmd}: ${if (msg.ok) "OK" else "FAILED"} ${msg.message}".trim())) } ?: m }

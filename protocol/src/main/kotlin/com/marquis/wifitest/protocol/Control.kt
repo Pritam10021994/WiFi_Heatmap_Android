@@ -282,6 +282,8 @@ class BeaconSender(
     private val beacon: () -> Beacon,
     private val targets: () -> List<InetAddress>,
     private val intervalMs: Long = 2000,
+    /** Lets Android bind the socket to the LAN network (so beacons never go out over mobile data). */
+    private val binder: (DatagramSocket) -> Unit = {},
 ) : Closeable {
     @Volatile private var running = false
     private var thread: Thread? = null
@@ -290,7 +292,7 @@ class BeaconSender(
         if (running) return
         running = true
         thread = Thread({
-            val sock = runCatching { DatagramSocket().apply { broadcast = true } }.getOrNull() ?: return@Thread
+            val sock = runCatching { DatagramSocket().apply { broadcast = true; runCatching { binder(this) } } }.getOrNull() ?: return@Thread
             sock.use {
                 while (running) {
                     val data = Proto.json.encodeToString(Beacon.serializer(), beacon()).toByteArray()

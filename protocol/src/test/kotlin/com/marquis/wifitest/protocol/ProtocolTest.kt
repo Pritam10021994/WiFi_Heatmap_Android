@@ -145,6 +145,43 @@ class ProtocolTest {
         }
     }
 
+    @Test fun heartbeatKeepsSlaveLinkAlive() {
+        val port = freePort()
+        val server = ControlServer(port, object : ControlServer.Listener {
+            override fun onHello(peer: ControlServer.Peer, hello: Hello) {}
+            override fun onMessage(peer: ControlServer.Peer, msg: Msg) { if (msg is Status) peer.send(Heartbeat(1)) }
+            override fun onDisconnected(peer: ControlServer.Peer) {}
+        }, readTimeoutMs = 1000)
+        server.start()
+        try {
+            val c = LineConnection.connect("127.0.0.1", port, readTimeoutMs = 1000)
+            c.send(Hello("d", "n"))
+            val t = Thread { repeat(10) { c.send(Status("d")); Thread.sleep(300) } }.apply { start() }
+            var beats = 0
+            val end = System.currentTimeMillis() + 2800
+            while (System.currentTimeMillis() < end) { if (c.read() is Heartbeat) beats++ else break }
+            t.join()
+            assertTrue("beats=$beats", beats >= 6)
+            assertTrue(!c.isClosed)
+            c.close()
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test fun beaconDiscoveryLoopback() {
+        val sender = BeaconSender({ Beacon(name = "Lab master", tputPort = 5299) }, { listOf(java.net.InetAddress.getByName("127.0.0.1")) }, 200)
+        sender.start()
+        try {
+            val found = BeaconListener.listen(3000)
+            assertNotNull(found)
+            assertEquals("Lab master", found!!.second.name)
+            assertEquals(Ports.CONTROL, found.second.port)
+        } finally {
+            sender.close()
+        }
+    }
+
     @Test fun throughputLoopback() {
         val port = freePort()
         val srv = ThroughputServer(port).also { it.start() }
