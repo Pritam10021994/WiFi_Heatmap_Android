@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "WiFi_Heatmap_Android"
-include(":app", ":protocol")
+include(":app", ":master", ":protocol")

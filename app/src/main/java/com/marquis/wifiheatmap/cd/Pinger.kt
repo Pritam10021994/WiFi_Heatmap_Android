@@ -43,7 +43,7 @@ object Pinger {
                 exec(target, addr, count, timeoutMs, intervalMs, start, "ICMP socket ${OsConstants.errnoName(e.errno)}")
             } else {
                 PingStats(target = target, totalMs = System.currentTimeMillis() - start, method = "icmp",
-                    error = "${e.functionName}: ${OsConstants.errnoName(e.errno) ?: e.errno}")
+                    error = "${e.message ?: OsConstants.errnoName(e.errno)}")
             }
         } catch (e: Exception) {
             PingStats(target = target, totalMs = System.currentTimeMillis() - start, method = "icmp",
