@@ -381,7 +381,6 @@ private fun TimersTab(hub: MasterHub) {
         item { Num("Gap between iterations (s)", cfg.gapSeconds) { set(cfg.copy(gapSeconds = it)) } }
         item { Num("Auto-connect timeout (s)", cfg.connectTimeoutSec) { set(cfg.copy(connectTimeoutSec = it)) } }
         item { Num("IPv4/IPv6 timeout (s)", cfg.ipTimeoutSec) { set(cfg.copy(ipTimeoutSec = it)) } }
-        item { Num("Pings per family", cfg.pingCount) { set(cfg.copy(pingCount = it)) } }
         item { Num("Wait after IPv4/IPv6 obtained, before ping (s)", cfg.prePingDelaySec) { set(cfg.copy(prePingDelaySec = it)) } }
         item { Num("Gap between IPv4 and IPv6 ping (s)", cfg.pingGapSec) { set(cfg.copy(pingGapSec = it)) } }
         item {
@@ -396,6 +395,35 @@ private fun TimersTab(hub: MasterHub) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("IPv6 mandatory for PASS", Modifier.weight(1f))
                 Switch(cfg.requireIpv6, { set(cfg.copy(requireIpv6 = it)) })
+            }
+        }
+        item { HorizontalDivider(color = C.Outline) }
+        item { Text("Ping settings", fontWeight = FontWeight.Bold) }
+        item { Text(cfg.pingDescribe(), color = C.Muted, fontSize = 12.sp) }
+        item { Choice("IP Version", listOf("AUTO", "IPV4", "IPV6"), cfg.pingIpVersion, true) { set(cfg.copy(pingIpVersion = it)) } }
+        item { Choice("Ping Type", listOf("ICMP", "TCP", "HTTP", "HTTPS"), cfg.pingType, true) { set(cfg.copy(pingType = it)) } }
+        item { Num("Requests count", cfg.pingCount) { set(cfg.copy(pingCount = it.coerceIn(1, 100))) } }
+        item { Num("Interval – delay between pings (ms)", cfg.pingIntervalMs) { set(cfg.copy(pingIntervalMs = it)) } }
+        item { Num("Request timeout – max wait for a reply (ms)", cfg.pingTimeoutMs) { set(cfg.copy(pingTimeoutMs = it)) } }
+        item { Num("General timeout – overall session (s, 0 = ∞)", cfg.pingGeneralTimeoutSec) { set(cfg.copy(pingGeneralTimeoutSec = it)) } }
+        if (cfg.isIcmp) {
+            item { Num("Packet size – ICMP payload (bytes, 0 = auto)", cfg.pingPacketSize) { set(cfg.copy(pingPacketSize = it)) } }
+            item { Num("Time To Live – max hops (0 = auto)", cfg.pingTtl) { set(cfg.copy(pingTtl = it.coerceIn(0, 255))) } }
+            item { Choice("Don't Fragment flag", listOf("DONT", "DO", "WANT"), cfg.pingDf, true) { set(cfg.copy(pingDf = it)) } }
+        } else {
+            item { Text("Packet size, TTL and Don't-Fragment apply to ICMP only.", color = C.Muted, fontSize = 12.sp) }
+            item { Num("Port (0 = ${if (cfg.pingType == "HTTPS") 443 else 80})", cfg.pingPort) { set(cfg.copy(pingPort = it.coerceIn(0, 65_535))) } }
+        }
+        if (cfg.pingType == "TCP") item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Treat ECONNREFUSED as reached", Modifier.weight(1f))
+                Switch(cfg.pingRefusedAsReached, { set(cfg.copy(pingRefusedAsReached = it)) })
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Resolve host names (off = IP targets only)", Modifier.weight(1f))
+                Switch(cfg.pingResolveNames, { set(cfg.copy(pingResolveNames = it)) })
             }
         }
         item { HorizontalDivider(color = C.Outline) }
@@ -422,6 +450,21 @@ private fun TimersTab(hub: MasterHub) {
                     "Stagger > 0 = devices cycle one after another.",
                 color = C.Muted, fontSize = 12.sp,
             )
+        }
+    }
+}
+
+@Composable
+private fun Choice(label: String, options: List<String>, selected: String, enabled: Boolean, onPick: (String) -> Unit) {
+    Column {
+        Text(label, fontSize = 13.sp, color = C.Muted)
+        androidx.compose.material3.SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            options.forEachIndexed { i, o ->
+                androidx.compose.material3.SegmentedButton(
+                    selected = selected == o, onClick = { onPick(o) }, enabled = enabled, icon = {},
+                    shape = androidx.compose.material3.SegmentedButtonDefaults.itemShape(i, options.size),
+                ) { Text(o, fontSize = 12.sp) }
+            }
         }
     }
 }

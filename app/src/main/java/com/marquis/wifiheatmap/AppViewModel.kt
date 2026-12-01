@@ -413,12 +413,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     pingMs = out.pingMs,
                     jitterMs = out.jitterMs,
                     phyMbps = phy,
-                    tputServer = out.server,
+                    tputServer = out.server + (if (out.note.isNotBlank()) " · ${out.note}" else ""),
                     tputStreams = settings.tputStreams,
-                    tputSeconds = if (settings.tputMode == "OOKLA") settings.ooklaDlSeconds else settings.tputSeconds,
+                    tputSeconds = if (settings.tputMode == "OOKLA") ((out.dl?.durationMs ?: out.ul?.durationMs ?: 0L) / 1000L).toInt() else settings.tputSeconds,
                     tputError = errs.joinToString("; "),
                 )
                 if (errs.isNotEmpty()) toast("Point $idx throughput: ${errs.first()}")
+                else if (out.note.isNotBlank()) toast("Point $idx: ${out.note.substringAfter("→ ").ifBlank { out.note }}")
             }
 
             val pts = s.points.map { if (it.index == idx) updated else it }

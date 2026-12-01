@@ -9,6 +9,7 @@ import com.marquis.wifiheatmap.data.AppSettings
 import com.marquis.wifitest.protocol.Beacon
 import com.marquis.wifitest.protocol.BeaconListener
 import com.marquis.wifitest.protocol.OoklaSpeedtest
+import com.marquis.wifitest.protocol.SpeedtestMode
 import com.marquis.wifitest.protocol.SpeedtestConfig
 import java.net.HttpURLConnection
 import com.marquis.wifitest.protocol.ThroughputClient
@@ -85,6 +86,8 @@ data class TputOutcome(
     val error: String,
     val pingMs: Double? = null,
     val jitterMs: Double? = null,
+    /** e.g. "timed run failed → one-shot DL+UL used". */
+    val note: String = "",
 )
 
 /** Test Case 2 – measures throughput at the current point, always over the Wi-Fi network. */
@@ -108,6 +111,8 @@ class ThroughputRunner(context: Context) {
                 dlSeconds = settings.ooklaDlSeconds, gapSeconds = settings.ooklaGapSeconds, ulSeconds = settings.ooklaUlSeconds,
                 streams = streams,
                 doDownload = settings.tputDirection != "UP", doUpload = settings.tputDirection != "DOWN",
+                mode = if (settings.ooklaMode == "STANDARD") SpeedtestMode.STANDARD else SpeedtestMode.TIMED,
+                autoFallback = settings.ooklaAutoFallback,
             )
             val test = OoklaSpeedtest(
                 cfg,
@@ -119,7 +124,7 @@ class ThroughputRunner(context: Context) {
                 val guard = launch { try { awaitCancellation() } finally { test.cancel() } }
                 try { runInterruptible { test.run { phase, mbps -> onProgress(phase, mbps) } } } finally { guard.cancel() }
             }
-            return@withContext TputOutcome(r.dl, r.ul, "Ookla · ${r.server}", r.error, r.pingMs, r.jitterMs)
+            return@withContext TputOutcome(r.dl, r.ul, "Ookla · ${r.server} · ${r.method}", r.error, r.pingMs, r.jitterMs, r.note)
         }
 
         if (settings.tputMode == "INTERNET") {

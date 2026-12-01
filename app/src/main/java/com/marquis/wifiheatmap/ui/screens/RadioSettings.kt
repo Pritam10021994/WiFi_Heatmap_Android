@@ -163,6 +163,8 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     var oDl by remember { mutableIntStateOf(vm.settings.ooklaDlSeconds) }
     var oGap by remember { mutableIntStateOf(vm.settings.ooklaGapSeconds) }
     var oUl by remember { mutableIntStateOf(vm.settings.ooklaUlSeconds) }
+    var oMode by remember { mutableStateOf(vm.settings.ooklaMode) }
+    var oFallback by remember { mutableStateOf(vm.settings.ooklaAutoFallback) }
 
     Scaffold(containerColor = Brand.Bg, topBar = { AppBar("Settings", null, onBack) }) { pad ->
         Column(
@@ -225,8 +227,20 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 when (tMode) {
                     "OOKLA" -> {
-                        Text("Ookla speedtest server (HTTP port 8080). Download for the DL time, wait the gap, then upload.",
+                        Text("Ookla speedtest server (Ookla TCP protocol on port 8080, HTTP fallback). Timed = download for the DL time, " +
+                            "wait the gap, then upload. One-shot = DL then UL straight away (~${com.marquis.wifitest.protocol.SpeedtestConfig().standardSeconds} s each), like the Ookla app.",
                             color = Brand.Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            listOf("TIMED" to "Timed DL/gap/UL", "STANDARD" to "One-shot DL+UL").forEachIndexed { i, (k, l) ->
+                                SegmentedButton(selected = oMode == k, onClick = { oMode = k; vm.settings.ooklaMode = k },
+                                    shape = SegmentedButtonDefaults.itemShape(i, 2)) { Text(l, fontSize = 13.sp) }
+                            }
+                        }
+                        if (oMode == "TIMED") Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("If the timed run fails, redo it as one-shot DL+UL", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            androidx.compose.material3.Switch(checked = oFallback, onCheckedChange = { oFallback = it; vm.settings.ooklaAutoFallback = it })
+                        }
                         Spacer(Modifier.height(6.dp))
                         OutlinedTextField(oHost, { oHost = it; vm.settings.ooklaHost = it }, label = { Text("Server host:port") },
                             singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -237,6 +251,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                             oHost = com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_HOST; vm.settings.ooklaHost = oHost
                             oName = com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_NAME; vm.settings.ooklaName = oName
                         }) { Text("Reset to Bharti Airtel – Gurgaon") }
+                        if (oMode == "TIMED") {
                         Text("Download: $oDl s", fontSize = 14.sp)
                         androidx.compose.material3.Slider(value = oDl.toFloat(), onValueChange = { oDl = it.toInt(); vm.settings.ooklaDlSeconds = oDl },
                             valueRange = 5f..60f, steps = 10)
@@ -246,6 +261,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                         Text("Upload: $oUl s", fontSize = 14.sp)
                         androidx.compose.material3.Slider(value = oUl.toFloat(), onValueChange = { oUl = it.toInt(); vm.settings.ooklaUlSeconds = oUl },
                             valueRange = 5f..60f, steps = 10)
+                        }
                     }
                     "LAN" -> {
                         Text("WTH1 server on the ONT LAN – Master app on ANOTHER device, or tools/wifi_test_server.py on a PC wired to the ONT. " +

@@ -33,7 +33,45 @@ data class CdConfig(
     val prePingDelaySec: Int = 5,
     /** Gap between the IPv4 ping and the IPv6 ping. */
     val pingGapSec: Int = 5,
+
+    // ---------------- Ping settings (Step 5)
+    /** AUTO = IPv4 then IPv6 (both, Test Case 3 default) · IPV4 = IPv4 only · IPV6 = IPv6 only. */
+    val pingIpVersion: String = "AUTO",
+    /** ICMP · TCP (connect) · HTTP · HTTPS. */
+    val pingType: String = "ICMP",
+    /** Overall limit for one ping session (per IP family), seconds; 0 = ∞. */
+    val pingGeneralTimeoutSec: Int = 0,
+    /** ICMP only: payload bytes; 0 = auto (56 → 64-byte ICMP message). */
+    val pingPacketSize: Int = 0,
+    /** ICMP only: IPv4 TTL / IPv6 hop limit; 0 = auto (system default). */
+    val pingTtl: Int = 0,
+    /** ICMP only: Don't-Fragment – DONT (never set DF) · DO (always set, no fragmentation) · WANT (path-MTU discovery). */
+    val pingDf: String = "DONT",
+    /** TCP / HTTP / HTTPS port; 0 = auto (TCP 80, HTTP 80, HTTPS 443). */
+    val pingPort: Int = 0,
+    /** TCP only: a refused connection (RST) still proves the host is reachable. */
+    val pingRefusedAsReached: Boolean = true,
+    /** Resolve host names over the Wi-Fi DNS; OFF = targets must be IP addresses (DNS never involved). */
+    val pingResolveNames: Boolean = true,
 ) {
+    val pingV4: Boolean get() = pingIpVersion != "IPV6"
+    val pingV6: Boolean get() = pingIpVersion != "IPV4"
+    val isIcmp: Boolean get() = pingType == "ICMP"
+    val effectivePort: Int get() = if (pingPort > 0) pingPort else if (pingType == "HTTPS") 443 else 80
+
+    fun pingDescribe(): String = buildString {
+        append(pingType)
+        if (!isIcmp) append(" :$effectivePort")
+        append(" · ${when (pingIpVersion) { "IPV4" -> "IPv4 only"; "IPV6" -> "IPv6 only"; else -> "IPv4+IPv6" }}")
+        append(" · ×$pingCount every ${pingIntervalMs} ms · timeout ${pingTimeoutMs} ms")
+        append(" · session ${if (pingGeneralTimeoutSec == 0) "∞" else "${pingGeneralTimeoutSec}s"}")
+        if (isIcmp) {
+            append(" · size ${if (pingPacketSize == 0) "auto" else "$pingPacketSize B"} · TTL ${if (pingTtl == 0) "auto" else pingTtl} · DF $pingDf")
+        }
+        if (pingType == "TCP" && pingRefusedAsReached) append(" · RST=reached")
+        if (!pingResolveNames) append(" · no DNS")
+    }
+
     fun sanitized(): CdConfig = copy(
         offSeconds = offSeconds.coerceIn(1, 3600),
         iterations = iterations.coerceIn(0, 100_000),
@@ -48,12 +86,20 @@ data class CdConfig(
         startDelaySec = startDelaySec.coerceIn(0, 86_400),
         prePingDelaySec = prePingDelaySec.coerceIn(0, 120),
         pingGapSec = pingGapSec.coerceIn(0, 120),
+        pingIpVersion = pingIpVersion.takeIf { it in listOf("AUTO", "IPV4", "IPV6") } ?: "AUTO",
+        pingType = pingType.takeIf { it in listOf("ICMP", "TCP", "HTTP", "HTTPS") } ?: "ICMP",
+        pingGeneralTimeoutSec = pingGeneralTimeoutSec.coerceIn(0, 3600),
+        pingPacketSize = pingPacketSize.coerceIn(0, 65_000),
+        pingTtl = pingTtl.coerceIn(0, 255),
+        pingDf = pingDf.takeIf { it in listOf("DONT", "DO", "WANT") } ?: "DONT",
+        pingPort = pingPort.coerceIn(0, 65_535),
     )
 
     fun describe(): String =
         "OFF ${offSeconds}s · ${if (iterations == 0) "∞" else iterations.toString()} iter · gap ${gapSeconds}s · " +
-            "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · wait ${prePingDelaySec}s · ping ×$pingCount " +
-            "($ipv4Target, gap ${pingGapSec}s, $ipv6Target)" +
+            "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · wait ${prePingDelaySec}s · " +
+            "ping ${listOfNotNull(ipv4Target.takeIf { pingV4 }, ipv6Target.takeIf { pingV6 }).joinToString(" → gap ${pingGapSec}s → ")} · " +
+            pingDescribe() +
             (if (requireIpv6) "" else " · IPv6 optional")
 }
 

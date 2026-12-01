@@ -48,6 +48,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -123,6 +124,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
         }
     }
     var cfg by remember { mutableStateOf(rt.engine.loadConfig()) }
+    var showPing by remember { mutableStateOf(false) }
     fun setCfg(c: CdConfig) { cfg = c; rt.engine.saveConfig(c) }
     var history by remember { mutableStateOf(rt.store.all()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
@@ -207,6 +209,8 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
     var logsOk by remember { mutableStateOf(LogCapture.permitted(ctx)) }
     LaunchedEffect(Unit) { while (true) { logsOk = LogCapture.permitted(ctx); delay(3000) } }
 
+    if (showPing) PingSettingsDialog(cfg, enabled = !busy, onChange = { setCfg(it) }, onDismiss = { showPing = false })
+
     Scaffold(containerColor = Brand.Bg, topBar = { AppBar("Connect–Disconnect", "Test Case 3 · Wi-Fi auto-reconnect + IPv4/IPv6 ping", onBack) }) { pad ->
         LazyColumn(
             Modifier.fillMaxSize().padding(pad).imePadding(),
@@ -256,19 +260,22 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         NumField("Connect timeout (s)", cfg.connectTimeoutSec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(connectTimeoutSec = it)) }
                         NumField("IP timeout (s)", cfg.ipTimeoutSec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(ipTimeoutSec = it)) }
-                        NumField("Pings", cfg.pingCount, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(pingCount = it)) }
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         NumField("Wait before ping (s)", cfg.prePingDelaySec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(prePingDelaySec = it)) }
                         NumField("IPv4→IPv6 ping gap (s)", cfg.pingGapSec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(pingGapSec = it)) }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(cfg.ipv4Target, { setCfg(cfg.copy(ipv4Target = it.trim())) }, label = { Text("IPv4 ping target") },
-                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(cfg.ipv6Target, { setCfg(cfg.copy(ipv6Target = it.trim())) }, label = { Text("IPv6 ping target") },
-                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { showPing = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text("Ping settings ›", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                "${listOfNotNull(cfg.ipv4Target.takeIf { cfg.pingV4 }, cfg.ipv6Target.takeIf { cfg.pingV6 }).joinToString(" → ")} · ${cfg.pingDescribe()}",
+                                color = Brand.Muted, fontSize = 12.sp,
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("IPv6 mandatory for PASS", fontSize = 14.sp)
@@ -350,7 +357,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                         } else {
                             Text("Step 2 → 5 per iteration", fontWeight = FontWeight.Bold)
                             Text(
-                                "Wi-Fi OFF ${cfg.offSeconds}s → ON → auto-connect to \"${brief.ssid.ifBlank { "current SSID" }}\" → IPv4 + IPv6 → wait ${cfg.prePingDelaySec}s → ping ${cfg.ipv4Target} → gap ${cfg.pingGapSec}s → ping ${cfg.ipv6Target}",
+                                "Wi-Fi OFF ${cfg.offSeconds}s → ON → auto-connect to \"${brief.ssid.ifBlank { "current SSID" }}\" → IPv4 + IPv6 → wait ${cfg.prePingDelaySec}s → ${cfg.pingType} ping ${listOfNotNull(cfg.ipv4Target.takeIf { cfg.pingV4 }, cfg.ipv6Target.takeIf { cfg.pingV6 }).joinToString(" → gap ${cfg.pingGapSec}s → ")}",
                                 color = Brand.Muted, fontSize = 13.sp,
                             )
                             if (ui.message.isNotBlank()) Text(ui.message, color = Brand.Amber, fontSize = 12.sp)

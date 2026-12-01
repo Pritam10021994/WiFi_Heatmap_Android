@@ -416,11 +416,11 @@ class CdEngine(
             tl.add("Wait ${cfg.prePingDelaySec} s before ping")
             hold(cfg.prePingDelaySec, "IP ready – waiting ${cfg.prePingDelaySec} s before ping")
         }
-        if (v4At != null) {
-            setPhase("Ping IPv4 ${cfg.ipv4Target}")
-            tl.add("Ping ${cfg.ipv4Target} ×${cfg.pingCount}")
+        if (v4At != null && cfg.pingV4) {
+            setPhase("Ping IPv4 ${cfg.ipv4Target} (${cfg.pingType})")
+            tl.add("Ping ${cfg.ipv4Target} ×${cfg.pingCount} – ${cfg.pingDescribe()}")
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv4Target, false, net, cfg.pingCount, cfg.pingTimeoutMs, cfg.pingIntervalMs)
+                Pinger.ping(cfg.ipv4Target, false, net, cfg)
             }
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(false), "IPv4"))
             ping4 = p.copy(reason = r)
@@ -428,15 +428,15 @@ class CdEngine(
             if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING4; reason = r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
-        if (v6At != null) {
-            if (v4At != null && cfg.pingGapSec > 0) {
+        if (v6At != null && cfg.pingV6) {
+            if (v4At != null && cfg.pingV4 && cfg.pingGapSec > 0) {
                 tl.add("Gap ${cfg.pingGapSec} s between IPv4 and IPv6 ping")
                 hold(cfg.pingGapSec, "Gap ${cfg.pingGapSec} s before IPv6 ping")
             }
-            setPhase("Ping IPv6 ${cfg.ipv6Target}")
-            tl.add("Ping ${cfg.ipv6Target} ×${cfg.pingCount}")
+            setPhase("Ping IPv6 ${cfg.ipv6Target} (${cfg.pingType})")
+            tl.add("Ping ${cfg.ipv6Target} ×${cfg.pingCount} – ${cfg.pingType}")
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv6Target, true, net, cfg.pingCount, cfg.pingTimeoutMs, cfg.pingIntervalMs)
+                Pinger.ping(cfg.ipv6Target, true, net, cfg)
             }
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(true), "IPv6"))
             ping6 = p.copy(reason = r)

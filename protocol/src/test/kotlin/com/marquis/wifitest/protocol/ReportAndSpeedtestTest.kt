@@ -6,13 +6,21 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.InputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class ReportAndSpeedtestTest {
 
-    /** Minimal OoklaServer-like HTTP mock (legacy endpoints, or only the fallback ones). */
-    private fun mockServer(legacy: Boolean): HttpServer {
+    // ------------------------------------------------------------------ HTTP mock (Airtel-like: everything redirects with 307)
+
+    /** OoklaServer-like HTTP mock. [redirects] = every endpoint answers 307 → /real/… (like speedtestggn1.airtel.in). */
+    private fun httpServer(redirects: Boolean, legacyOnly: Boolean = false): HttpServer {
         val srv = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         srv.executor = Executors.newCachedThreadPool()
         val chunk = ByteArray(64 * 1024)
@@ -26,43 +34,184 @@ class ReportAndSpeedtestTest {
                 }
             }
         }
+        fun drain(ex: com.sun.net.httpserver.HttpExchange) = ex.requestBody.use { i -> val b = ByteArray(64 * 1024); while (i.read(b) >= 0) Unit }
         fun sink(ex: com.sun.net.httpserver.HttpExchange) {
-            ex.requestBody.use { i -> val b = ByteArray(64 * 1024); while (i.read(b) >= 0) Unit }
+            drain(ex)
             val r = "size=1".toByteArray()
             ex.sendResponseHeaders(200, r.size.toLong()); ex.responseBody.use { it.write(r) }
         }
-        srv.createContext("/speedtest/latency.txt") { ex -> val r = "test=test\n".toByteArray(); ex.sendResponseHeaders(200, r.size.toLong()); ex.responseBody.use { it.write(r) } }
-        if (legacy) {
-            srv.createContext("/speedtest/random4000x4000.jpg") { ex -> stream(ex, 30_000_000) }
-            srv.createContext("/speedtest/upload.php") { ex -> sink(ex) }
-        } else {
-            srv.createContext("/speedtest/random4000x4000.jpg") { ex -> ex.sendResponseHeaders(404, -1); ex.close() }
-            srv.createContext("/speedtest/upload.php") { ex -> ex.requestBody.close(); ex.sendResponseHeaders(404, -1); ex.close() }
-            srv.createContext("/download") { ex -> stream(ex, 30_000_000) }
-            srv.createContext("/upload") { ex -> sink(ex) }
+        fun redirect(ex: com.sun.net.httpserver.HttpExchange, to: String) {
+            drain(ex)
+            ex.responseHeaders.add("Location", to)
+            ex.sendResponseHeaders(307, -1); ex.close()
+        }
+        fun notFound(ex: com.sun.net.httpserver.HttpExchange) { drain(ex); ex.sendResponseHeaders(404, -1); ex.close() }
+        srv.createContext("/real/download") { ex -> stream(ex, 30_000_000) }
+        srv.createContext("/real/upload") { ex -> sink(ex) }
+        val dl = listOf("/download", "/speedtest/random4000x4000.jpg")
+        val ul = listOf("/upload", "/speedtest/upload.php")
+        dl.forEach { p ->
+            srv.createContext(p) { ex ->
+                when {
+                    legacyOnly && p == "/download" -> notFound(ex)
+                    redirects -> redirect(ex, "/real/download")
+                    else -> stream(ex, 30_000_000)
+                }
+            }
+        }
+        ul.forEach { p ->
+            srv.createContext(p) { ex ->
+                when {
+                    legacyOnly && p == "/upload" -> notFound(ex)
+                    redirects -> redirect(ex, "/real/upload")
+                    else -> sink(ex)
+                }
+            }
         }
         srv.start()
         return srv
     }
 
-    private fun runSpeedtest(legacy: Boolean) {
-        val srv = mockServer(legacy)
-        try {
-            val cfg = SpeedtestConfig(host = "127.0.0.1:${srv.address.port}", dlSeconds = 2, gapSeconds = 1, ulSeconds = 2, streams = 2, warmupMs = 300)
-            val phases = ArrayList<String>()
-            val r = OoklaSpeedtest(cfg).run { p, _ -> if (phases.lastOrNull() != p) phases += p }
-            assertEquals("", r.error)
-            assertNotNull(r.pingMs)
-            assertTrue("dl ${r.dl}", (r.dl?.mbps ?: 0.0) > 1.0)
-            assertTrue("ul ${r.ul}", (r.ul?.mbps ?: 0.0) > 1.0)
-            assertTrue(phases.any { it.contains("Gap") })
-        } finally {
-            srv.stop(0)
+    // ------------------------------------------------------------------ Ookla TCP protocol mock
+
+    private class TcpOokla(val dropAfterUpload: Boolean = false) : AutoCloseable {
+        val ss = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        @Volatile var rejectUploads = false
+        val uploads = AtomicInteger()
+        val port get() = ss.localPort
+        init {
+            Thread {
+                while (!ss.isClosed) {
+                    val c = try { ss.accept() } catch (_: Exception) { break }
+                    Thread { serve(c) }.apply { isDaemon = true; start() }
+                }
+            }.apply { isDaemon = true; start() }
         }
+        private fun line(i: InputStream): String? {
+            val sb = StringBuilder()
+            while (true) { val b = i.read(); if (b < 0) return null; if (b == '\n'.code) return sb.toString(); sb.append(b.toChar()) }
+        }
+        private fun serve(c: Socket) = c.use {
+            try {
+                val i = BufferedInputStream(c.getInputStream()); val o = c.getOutputStream()
+                val pat = "JABCDEFGHI".repeat(6554).toByteArray()
+                while (true) {
+                    val l = line(i) ?: break
+                    val p = l.trim().split(' ')
+                    when (p[0]) {
+                        "HI" -> o.write("HELLO 2.11 (2.11.3) 2026-01-01.0000.mock\n".toByteArray())
+                        "PING" -> o.write("PONG ${System.currentTimeMillis()}\n".toByteArray())
+                        "DOWNLOAD" -> {
+                            var left = p[1].toLong() - 1
+                            o.write("DOWNLOAD ".toByteArray()); left -= 9
+                            while (left > 0) { val n = minOf(left, pat.size.toLong()).toInt(); o.write(pat, 0, n); left -= n }
+                            o.write('\n'.code)
+                        }
+                        "UPLOAD" -> {
+                            if (rejectUploads) return@use
+                            var left = p[1].toLong() - (l.length + 1)
+                            val b = ByteArray(64 * 1024)
+                            while (left > 0) { val n = i.read(b, 0, minOf(left, b.size.toLong()).toInt()); if (n < 0) return@use; left -= n }
+                            o.write("OK ${p[1]} ${System.currentTimeMillis()}\n".toByteArray())
+                            uploads.incrementAndGet()
+                            if (dropAfterUpload) { o.flush(); return@use }
+                        }
+                        "QUIT" -> return@use
+                        else -> o.write("ERROR\n".toByteArray())
+                    }
+                    o.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        override fun close() = ss.close()
     }
 
-    @Test fun ooklaLegacyEndpoints() = runSpeedtest(true)
-    @Test fun ooklaFallbackEndpoints() = runSpeedtest(false)
+    private fun cfg(port: Int, mode: SpeedtestMode = SpeedtestMode.TIMED) = SpeedtestConfig(
+        host = "127.0.0.1:$port", dlSeconds = 2, gapSeconds = 1, ulSeconds = 3, streams = 2, warmupMs = 300, mode = mode, standardSeconds = 2,
+    )
+
+    private fun assertGood(r: SpeedtestResult, cfg: SpeedtestConfig) {
+        assertEquals("", r.error)
+        assertNotNull(r.pingMs)
+        assertTrue("dl ${r.dl}", (r.dl?.mbps ?: 0.0) > 1.0)
+        assertTrue("ul ${r.ul}", (r.ul?.mbps ?: 0.0) > 1.0)
+        val ulS = if (cfg.mode == SpeedtestMode.STANDARD) cfg.standardSeconds else cfg.ulSeconds
+        // the upload phase must run (almost) its full time – the field bug was UL ending after ~5 s of 30
+        assertTrue("ul ran ${r.ul?.durationMs} ms of ${ulS * 1000}", (r.ul?.durationMs ?: 0) >= ulS * 1000 * 0.85)
+    }
+
+    @Test fun ooklaTcpProtocolTimed() = TcpOokla().use { srv ->
+        val c = cfg(srv.port)
+        val phases = ArrayList<String>()
+        val r = OoklaSpeedtest(c).run { p, _ -> if (phases.lastOrNull() != p) phases += p }
+        assertGood(r, c)
+        assertTrue(r.method, r.method.contains("TCP"))
+        assertTrue(phases.any { it.startsWith("Gap") })
+    }
+
+    @Test fun ooklaTcpReconnectsKeepUploadRunning() = TcpOokla(dropAfterUpload = true).use { srv ->
+        val c = cfg(srv.port)
+        val r = OoklaSpeedtest(c).run()
+        assertGood(r, c)
+        assertTrue("uploads ${srv.uploads.get()}", srv.uploads.get() >= 3)
+    }
+
+    @Test fun ooklaFailedTimedUploadFallsBackToOneShot() = TcpOokla().use { srv ->
+        srv.rejectUploads = true
+        val c = cfg(srv.port)
+        val r = OoklaSpeedtest(c).run { p, _ -> if (p.startsWith("Retrying")) srv.rejectUploads = false }
+        assertGood(r, c.copy(mode = SpeedtestMode.STANDARD))
+        assertTrue(r.note, r.note.contains("one-shot") && r.note.contains("UL"))
+    }
+
+    @Test fun ooklaOneShotMode() = TcpOokla().use { srv ->
+        val c = cfg(srv.port, SpeedtestMode.STANDARD)
+        val phases = ArrayList<String>()
+        val r = OoklaSpeedtest(c).run { p, _ -> if (phases.lastOrNull() != p) phases += p }
+        assertGood(r, c)
+        assertTrue(phases.none { it.startsWith("Gap") })
+    }
+
+    @Test fun ooklaHttpFollows307Redirects() {
+        val srv = httpServer(redirects = true)
+        try {
+            val c = cfg(srv.address.port)
+            val r = OoklaSpeedtest(c).run()
+            assertGood(r, c)
+            assertTrue(r.method, r.method.contains("HTTP"))
+        } finally { srv.stop(0) }
+    }
+
+    @Test fun ooklaHttpLegacyEndpoints() {
+        val srv = httpServer(redirects = false, legacyOnly = true)
+        try {
+            val c = cfg(srv.address.port)
+            assertGood(OoklaSpeedtest(c).run(), c)
+        } finally { srv.stop(0) }
+    }
+
+    @Test fun ooklaUnreachableServerFailsCleanly() {
+        val dead = ServerSocket(0).use { it.localPort }
+        val r = OoklaSpeedtest(cfg(dead).copy(autoFallback = false)).run()
+        assertTrue(r.error, r.error.isNotBlank())
+        assertTrue(r.dl?.ok != true && r.ul?.ok != true)
+    }
+
+    @Test fun pingConfigDefaultsAndSanitize() {
+        val d = CdConfig()
+        assertTrue(d.pingV4 && d.pingV6 && d.isIcmp)
+        assertEquals(80, d.effectivePort)
+        val c = d.copy(pingType = "HTTPS", pingIpVersion = "IPV6", pingTtl = 999, pingDf = "X", pingPort = 0).sanitized()
+        assertEquals(443, c.effectivePort)
+        assertEquals(255, c.pingTtl)
+        assertEquals("DONT", c.pingDf)
+        assertTrue(!c.pingV4 && c.pingV6)
+        assertTrue(c.describe(), c.describe().contains("HTTPS :443") && !c.describe().contains("8.8.8.8"))
+        // older saved JSON without the new fields still loads with defaults
+        val old = Proto.json.decodeFromString(CdConfig.serializer(), "{\"offSeconds\":7}")
+        assertEquals("ICMP", old.pingType); assertEquals(7, old.offSeconds)
+    }
 
     private fun sampleRun(): CdRun {
         val ok = PingStats.from("8.8.8.8", "icmp", listOf(10.0, 12.0), 10, 300)

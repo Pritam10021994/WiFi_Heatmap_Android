@@ -151,11 +151,15 @@ object CdDiagnosis {
             s.received == s.sent && s.sent > 0 -> ""
             "ENETUNREACH" in err || !e.hasRoute -> "${e.family} network unreachable – no ${e.family} default route on Wi-Fi"
             "EHOSTUNREACH" in err -> "${e.family} host unreachable – ICMP unreachable from ONT/upstream"
+            "EMSGSIZE" in err -> "${e.family} packet larger than the path MTU with Don't-Fragment set – reduce packet size or set DF to DONT"
+            "DNS OFF" in err.uppercase() -> "${e.family} ping not sent: ${s.error}"
+            "ECONNREFUSED" in err || "REFUSED" in err -> "${e.family} ${s.target} refused the TCP connection (port closed) – host is reachable, service is not"
             "EACCES" in err || "EPERM" in err -> "${e.family} ping not permitted on this phone (ICMP sockets blocked) – used fallback"
             s.error.isNotBlank() && s.received == 0 -> "${e.family} ping error: ${s.error}"
+            "GENERAL TIMEOUT" in err && s.received > 0 -> "${e.family} session hit the general timeout after ${s.sent} requests (${s.received} answered)"
             s.received == 0 && !e.validated ->
-                "No ${e.family} echo replies and Android reports NO INTERNET – ONT WAN/PPPoE down, NAT/firewall or upstream outage"
-            s.received == 0 -> "No ${e.family} echo replies from ${s.target} although Android validated internet – ICMP filtered upstream or target unreachable over ${e.family}"
+                "No ${e.family} ping replies and Android reports NO INTERNET – ONT WAN/PPPoE down, NAT/firewall or upstream outage"
+            s.received == 0 -> "No ${e.family} ping replies from ${s.target} although Android validated internet – ICMP filtered upstream or target unreachable over ${e.family}"
             else -> "${e.family} packet loss ${s.lossPct}% (${s.received}/${s.sent}) – unstable link or congestion"
         }
     }

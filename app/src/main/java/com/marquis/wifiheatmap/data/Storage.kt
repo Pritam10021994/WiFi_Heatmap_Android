@@ -178,6 +178,16 @@ class AppSettings(context: Context) {
         get() = p.getInt("ooklaGap", 5)
         set(v) = p.edit().putInt("ooklaGap", v.coerceIn(0, 60)).apply()
 
+    /** "TIMED" = DL/gap/UL with the times below; "STANDARD" = one-shot DL+UL test like the Ookla app. */
+    var ooklaMode: String
+        get() = p.getString("ooklaMode", null) ?: "TIMED"
+        set(v) = p.edit().putString("ooklaMode", v).apply()
+
+    /** A failed timed run is automatically redone as one-shot DL+UL. */
+    var ooklaAutoFallback: Boolean
+        get() = p.getBoolean("ooklaFallback", true)
+        set(v) = p.edit().putBoolean("ooklaFallback", v).apply()
+
     var ooklaUlSeconds: Int
         get() = p.getInt("ooklaUl", 30)
         set(v) = p.edit().putInt("ooklaUl", v.coerceIn(5, 60)).apply()
