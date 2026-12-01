@@ -57,6 +57,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -458,11 +461,11 @@ private fun TimersTab(hub: MasterHub) {
 private fun Choice(label: String, options: List<String>, selected: String, enabled: Boolean, onPick: (String) -> Unit) {
     Column {
         Text(label, fontSize = 13.sp, color = C.Muted)
-        androidx.compose.material3.SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             options.forEachIndexed { i, o ->
-                androidx.compose.material3.SegmentedButton(
+                SegmentedButton(
                     selected = selected == o, onClick = { onPick(o) }, enabled = enabled, icon = {},
-                    shape = androidx.compose.material3.SegmentedButtonDefaults.itemShape(i, options.size),
+                    shape = SegmentedButtonDefaults.itemShape(i, options.size),
                 ) { Text(o, fontSize = 12.sp) }
             }
         }
