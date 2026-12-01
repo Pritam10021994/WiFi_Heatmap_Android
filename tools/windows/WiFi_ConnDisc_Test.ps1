@@ -952,7 +952,7 @@ Say ''
 
 $etl = Join-Path $dir 'capture.etl'; $capturing = $false
 if ($Capture) {
-    try { & pktmon filter remove 2>$null | Out-Null; & pktmon start --capture --pkt-size 256 --file-name "$etl" 2>&1 | Out-Null; $capturing = ($LASTEXITCODE -eq 0); if ($capturing) { Say 'Packet capture ON (pktmon)' 'DarkCyan' } else { Say 'pktmon could not start – capture skipped (Windows 10 2004+ needed)' 'Yellow' } }
+    try { & pktmon filter remove 2>$null | Out-Null; & pktmon start --capture --pkt-size 0 --file-size 1024 --file-name "$etl" 2>&1 | Out-Null; $capturing = ($LASTEXITCODE -eq 0); if ($capturing) { Say 'Packet capture ON (pktmon)' 'DarkCyan' } else { Say 'pktmon could not start – capture skipped (Windows 10 2004+ needed)' 'Yellow' } }
     catch { Say 'pktmon not available – capture skipped' 'Yellow' }
 }
 
