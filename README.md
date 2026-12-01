@@ -92,6 +92,29 @@ Since Android 10, `WifiManager.setWifiEnabled()` only works for apps whose **tar
 The tester app therefore targets API 28 (it still runs on Android 10–15, internal distribution only). Rooted phones also fall
 back to `svc wifi`. Some OEM skins (e.g. MIUI) show their own "allow app to change Wi-Fi" prompt the first time — choose *Always allow*.
 
+
+## Test Case 3 on a Windows laptop (`tools/windows`)
+
+Same agenda and the **same KPIs / CSV columns / PDF summary / Sheet sync** as the Android app, for Windows 10 (2004+) / 11 laptops – nothing to install.
+
+1. Connect the laptop to the ONT SSID once and tick **Connect automatically**.
+2. Copy `tools/windows` to the laptop and double-click **`Run_Test3.bat`** (asks for admin rights, then for iterations, OFF time, ping type, ONT details).
+3. Results land in `tools/windows/results/<PC>_<RunId>/`: `.csv` (56 columns, identical to the app), `.pdf` + `.html` report, `.log` (lower-layer events), `.json`, optional `capture.pcapng`, `wlan-report.html`.
+
+| Android | Windows equivalent |
+|---|---|
+| Wi-Fi OFF / ON | Disable / Enable the Wi-Fi adapter |
+| Auto-connect | adapter media connected to the same SSID (`netsh wlan show interfaces`) |
+| IPv4 / IPv6 | DHCPv4 address (APIPA 169.254 = fail) / global IPv6 (SLAAC / DHCPv6) |
+| Validated (ms) | Windows **NCSI** reports *Internet* |
+| Ping bound to Wi-Fi | ICMP `ping.exe -S <Wi-Fi IP>` (size / TTL / DF), TCP / HTTP / HTTPS sockets bound to the Wi-Fi IP |
+| logcat lower-layer cause | Event logs: WLAN-AutoConfig (8002 connect failed, 11002 association failed, 11006 security failed, 8003 disconnected), DHCP / DHCPv6 client, NCSI |
+| — | `-Capture` → **.pcapng** with `pktmon` (DHCP, DHCPv6, RA/NS, ICMP – open in Wireshark) |
+
+Command-line options mirror the app: `-Iterations -OffSeconds -GapSeconds -ConnectTimeoutSec -IpTimeoutSec -PrePingDelaySec -PingGapSec -Ipv6Optional -PingIpVersion AUTO|IPV4|IPV6 -PingType ICMP|TCP|HTTP|HTTPS -PingCount -PingIntervalMs -PingTimeoutMs -PingGeneralTimeoutSec -PacketSize -Ttl -DontFragment DONT|DO|WANT -Port -RefusedNotReached -NoResolve -OntModel -OntFirmware -OntSerial -ScriptUrl -ApiKey -Capture`.
+Example: `Run_Test3.bat -Iterations 100 -OffSeconds 10 -OntModel HG8145X6 -OntFirmware V5R021 -Capture`. Preview the report without touching Wi-Fi: `powershell -ExecutionPolicy Bypass -File WiFi_ConnDisc_Test.ps1 -Demo`.
+Notes: RSSI is converted from Windows signal quality (dBm ≈ quality/2 − 100) unless Windows reports RSSI directly; Windows 11 24H2 needs *Location* on for desktop apps to read the SSID; for IPv6 ICMP the DF flag does not apply (IPv6 routers never fragment).
+
 ## Master app – controlling 5–10 slave phones
 
 ```
