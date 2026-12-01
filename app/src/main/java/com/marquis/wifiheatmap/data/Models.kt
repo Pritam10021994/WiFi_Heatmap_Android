@@ -132,6 +132,12 @@ data class MeasurementPoint(
     val tputStreams: Int = 0,
     val tputSeconds: Int = 0,
     val tputError: String = "",
+    val pingMs: Double? = null,
+    val jitterMs: Double? = null,
+    val dlBytes: Long = 0,
+    val ulBytes: Long = 0,
+    /** Wi-Fi PHY rate (max of link/Tx/Rx) while the throughput test ran – sanity reference. */
+    val phyMbps: Int = 0,
 )
 
 @Serializable

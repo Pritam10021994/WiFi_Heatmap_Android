@@ -26,7 +26,7 @@ object CdExport {
         "Client MAC", "IPv4", "IPv6 (global)", "Gateway", "DNS", "DHCP server", "Lease (s)",
         "Ping4 target", "Ping4 sent", "Ping4 recv", "Ping4 loss %", "Ping4 min", "Ping4 avg", "Ping4 max", "Ping4 first reply (ms)", "Ping4 total (ms)", "Ping4 reason",
         "Ping6 target", "Ping6 sent", "Ping6 recv", "Ping6 loss %", "Ping6 min", "Ping6 avg", "Ping6 max", "Ping6 first reply (ms)", "Ping6 total (ms)", "Ping6 reason",
-        "Timeline",
+        "Timeline", "Lower-layer cause", "Lower-layer log lines",
     )
 
     fun timeline(it: CdIteration): String = it.timeline.joinToString(" | ") { e -> "+${"%.2f".format(Locale.US, e.tMs / 1000.0)}s ${e.event}" }
@@ -41,7 +41,7 @@ object CdExport {
             it.ipv6Ms, it.ipv6AfterAssocMs, it.validatedMs, l.ssid, l.bssid, l.band, l.channel.takeIf { c -> c > 0 }, l.rssi.takeIf { r -> r != 0 },
             l.linkMbps.takeIf { s -> s > 0 }, l.clientMac, l.ipv4, CdDiagnosis.globalIpv6(l.ipv6).joinToString(" "), l.gateway,
             l.dns.joinToString(" "), it.dhcpServer, it.leaseSec.takeIf { s -> s > 0 },
-        ) + p(it.ping4) + p(it.ping6) + listOf(timeline(it))
+        ) + p(it.ping4) + p(it.ping6) + listOf(timeline(it), it.logCause, it.logLines.joinToString(" || "))
     }
 
     /** One CSV for one run: summary block + one row per iteration. */
@@ -53,6 +53,16 @@ object CdExport {
         sb.append("Wi-Fi Connect-Disconnect Test (Test Case 3)\n")
         kv("Run ID", run.runId); kv("Device", "${run.deviceName} (${run.deviceModel})"); kv("Android / firmware", "${run.android} / ${run.firmware}")
         kv("Tester", run.tester); kv("Source", run.source); kv("Config", run.config.describe())
+        kv("Android device", "${run.deviceModel} · Android ${run.android} · ${run.firmware}")
+        kv("ONT model", run.ont.model); kv("ONT firmware", run.ont.firmware); kv("ONT serial", run.ont.serial)
+        val e = run.iterations.events()
+        kv("Iterations performed", e.iterations)
+        kv("Wi-Fi auto-connect pass/fail", e.connect.text())
+        kv("IPv4 address pass/fail", e.ipv4.text())
+        kv("IPv4 ping pass/fail", e.ping4.text())
+        kv("IPv6 address pass/fail", e.ipv6.text())
+        kv("IPv6 ping pass/fail", e.ping6.text())
+        kv("Lower-layer logs", run.logCapture)
         kv("SSID", b.ssid); kv("Band", b.band); kv("Channel", b.channel); kv("BSSID", b.bssid); kv("Client MAC", b.clientMac)
         kv("Baseline RSSI (dBm)", b.rssi); kv("Baseline link (Mbps)", b.linkMbps); kv("Baseline IPv4", b.ipv4); kv("Baseline IPv6", b.ipv6.joinToString(" "))
         kv("Started", fmt(run.startedAt)); kv("Ended", fmt(run.endedAt)); kv("Stopped", run.stoppedReason)
@@ -77,8 +87,9 @@ object CdExport {
     }
 
     /** Payload for apps-script/Code.gs action "sync_cd". */
-    fun sheetPayload(run: CdRun, apiKey: String): JsonObject {
+    fun sheetPayload(run: CdRun, apiKey: String, pdf: ByteArray? = null, logText: String? = null): JsonObject {
         val s = run.summary()
+        val e = run.iterations.events()
         val b = run.baseline
         return buildJsonObject {
             put("action", "sync_cd")
@@ -96,7 +107,12 @@ object CdExport {
                 put("avgPing4Ms", s.avgPing4Ms); put("avgPing6Ms", s.avgPing6Ms)
                 put("ping4LossPct", s.ping4LossPct); put("ping6LossPct", s.ping6LossPct)
                 put("topReason", s.topReason); put("config", run.config.describe()); put("stoppedReason", run.stoppedReason)
+                put("ontModel", run.ont.model); put("ontFirmware", run.ont.firmware); put("ontSerial", run.ont.serial)
+                put("connectRatio", e.connect.text()); put("ipv4Ratio", e.ipv4.text()); put("ping4Ratio", e.ping4.text())
+                put("ipv6Ratio", e.ipv6.text()); put("ping6Ratio", e.ping6.text()); put("logCapture", run.logCapture)
             })
+            pdf?.let { put("pdfBase64", java.util.Base64.getEncoder().encodeToString(it)) }
+            logText?.takeIf { it.isNotBlank() }?.let { put("logText", it.takeLast(3_000_000)) }
             put("headers", buildJsonArray { ITERATION_HEADERS.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
             put("rows", buildJsonArray {
                 run.iterations.forEach { itn ->

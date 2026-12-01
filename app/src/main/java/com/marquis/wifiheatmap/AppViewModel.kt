@@ -387,17 +387,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val out = tput.run(settings) { phase, mbps ->
                     _capture.value = CaptureUi(idx, true, secs, secs, rssiList, tputPhase = phase, liveMbps = mbps)
                 }
+                // sanity: over Wi-Fi the result can never exceed the Wi-Fi PHY rate
+                val w = wifi.snapshot()
+                val phy = maxOf(w.linkSpeedMbps, w.txLinkMbps, w.rxLinkMbps, samples.maxOfOrNull { maxOf(it.linkSpeedMbps, it.txLinkMbps, it.rxLinkMbps) } ?: 0)
+                val limit = phy * 1.2 + 5
+                val errs = mutableListOf<String>()
+                if (out.error.isNotBlank()) errs += out.error
+                fun valid(r: com.marquis.wifitest.protocol.ThroughputResult?, tag: String): Boolean {
+                    if (r == null || !r.ok) return false
+                    if (phy > 0 && r.mbps > limit) {
+                        errs += "$tag ${r.mbps} Mbps rejected – higher than the Wi-Fi PHY rate $phy Mbps (test did not run over the ONT Wi-Fi)"
+                        return false
+                    }
+                    return true
+                }
+                val dlOk = valid(out.dl, "DL")
+                val ulOk = valid(out.ul, "UL")
                 updated = updated.copy(
-                    dlMbps = out.dl?.takeIf { it.ok }?.mbps,
-                    ulMbps = out.ul?.takeIf { it.ok }?.mbps,
-                    dlPeakMbps = out.dl?.takeIf { it.ok }?.peakMbps,
-                    ulPeakMbps = out.ul?.takeIf { it.ok }?.peakMbps,
+                    dlMbps = out.dl?.takeIf { dlOk }?.mbps,
+                    ulMbps = out.ul?.takeIf { ulOk }?.mbps,
+                    dlPeakMbps = out.dl?.takeIf { dlOk }?.peakMbps,
+                    ulPeakMbps = out.ul?.takeIf { ulOk }?.peakMbps,
+                    dlBytes = out.dl?.bytes ?: 0,
+                    ulBytes = out.ul?.bytes ?: 0,
+                    pingMs = out.pingMs,
+                    jitterMs = out.jitterMs,
+                    phyMbps = phy,
                     tputServer = out.server,
                     tputStreams = settings.tputStreams,
-                    tputSeconds = settings.tputSeconds,
-                    tputError = out.error,
+                    tputSeconds = if (settings.tputMode == "OOKLA") settings.ooklaDlSeconds else settings.tputSeconds,
+                    tputError = errs.joinToString("; "),
                 )
-                if (out.error.isNotBlank()) toast("Point $idx throughput: ${out.error}")
+                if (errs.isNotEmpty()) toast("Point $idx throughput: ${errs.first()}")
             }
 
             val pts = s.points.map { if (it.index == idx) updated else it }

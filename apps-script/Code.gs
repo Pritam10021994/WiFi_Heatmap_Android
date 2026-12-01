@@ -45,7 +45,7 @@ var READING_HEADERS = [
   'Session ID', 'ONT Model', 'ONT Firmware', 'WiFi Tech', 'Test Date', 'Point', 'X (norm)', 'Y (norm)',
   'Avg RSSI', 'Min', 'Max', 'Median', 'Std Dev', 'Samples', 'Quality', 'Avg Link (Mbps)', 'Channel', 'Freq (MHz)',
   'BSSID', 'Roamed', 'Captured At', 'Cell RAT', 'Cell PCI', 'Cell RSRP', 'Cell RSRQ', 'Cell SINR',
-  'DL (Mbps)', 'UL (Mbps)', 'Throughput error'
+  'DL (Mbps)', 'UL (Mbps)', 'Throughput error', 'Ping (ms)', 'Jitter (ms)'
 ];
 
 var REGISTRY_HEADERS = [
@@ -61,7 +61,10 @@ var CD_RUN_HEADERS = [
   'Run ID', 'Device ID', 'Device', 'Model', 'Android', 'Phone firmware', 'Tester', 'Source', 'SSID', 'Band', 'Channel',
   'BSSID', 'Client MAC', 'Baseline RSSI', 'Start', 'End', 'Planned', 'Done', 'Pass', 'Fail', 'Success %',
   'Avg auto-connect (ms)', 'Min auto-connect (ms)', 'Max auto-connect (ms)', 'Avg IPv4 (ms)', 'Avg IPv6 (ms)',
-  'Avg ping4 (ms)', 'Avg ping6 (ms)', 'Ping4 loss %', 'Ping6 loss %', 'Most common failure', 'Config', 'Status', 'Raw JSON', 'Synced At'
+  'Avg ping4 (ms)', 'Avg ping6 (ms)', 'Ping4 loss %', 'Ping6 loss %', 'Most common failure', 'Config', 'Status', 'Raw JSON', 'Synced At',
+  // v4 (appended so older rows stay aligned)
+  'ONT model', 'ONT firmware', 'ONT serial', 'Auto-connect pass/fail', 'IPv4 address pass/fail', 'IPv4 ping pass/fail',
+  'IPv6 address pass/fail', 'IPv6 ping pass/fail', 'Lower-layer logs', 'Report PDF', 'Log file'
 ];
 // must match CdExport.ITERATION_HEADERS in the Android protocol module (the app also sends them)
 var CD_ITER_HEADERS = [
@@ -71,7 +74,7 @@ var CD_ITER_HEADERS = [
   'Client MAC', 'IPv4', 'IPv6 (global)', 'Gateway', 'DNS', 'DHCP server', 'Lease (s)',
   'Ping4 target', 'Ping4 sent', 'Ping4 recv', 'Ping4 loss %', 'Ping4 min', 'Ping4 avg', 'Ping4 max', 'Ping4 first reply (ms)', 'Ping4 total (ms)', 'Ping4 reason',
   'Ping6 target', 'Ping6 sent', 'Ping6 recv', 'Ping6 loss %', 'Ping6 min', 'Ping6 avg', 'Ping6 max', 'Ping6 first reply (ms)', 'Ping6 total (ms)', 'Ping6 reason',
-  'Timeline'
+  'Timeline', 'Lower-layer cause', 'Lower-layer log lines'
 ];
 
 // ===== entry points ===========================================================
@@ -187,7 +190,7 @@ function syncSession_(b) {
         num_(r.x), num_(r.y), num_(r.avg), num_(r.min), num_(r.max), num_(r.median), num_(r.std), num_(r.samples),
         r.quality, num_(r.linkMbps), num_(r.channel), num_(r.freq), r.bssid, r.roamed ? 'YES' : '', parseTs_(r.time) || r.time,
         r.cellRat, r.cellPci, r.cellRsrp, r.cellRsrq, r.cellSinr,
-        num_(r.dlMbps), num_(r.ulMbps), r.tputError || ''
+        num_(r.dlMbps), num_(r.ulMbps), r.tputError || '', num_(r.pingMs), num_(r.jitterMs)
       ];
     });
     if (readings.length) rs.getRange(rs.getLastRow() + 1, 1, readings.length, READING_HEADERS.length).setValues(readings);
@@ -231,6 +234,16 @@ function syncCd_(b) {
       raw = folder.createFile(Utilities.newBlob(b.rawJson, 'application/json', safeName_(r.deviceName) + '_' + safeName_(r.runId) + '.json'));
       raw.setDescription(tag);
     }
+    var base = safeName_(r.deviceName) + '_' + safeName_(r.runId);
+    var pdf = null, logf = null;
+    if (b.pdfBase64) {
+      pdf = folder.createFile(Utilities.newBlob(Utilities.base64Decode(b.pdfBase64), 'application/pdf', base + '_report.pdf'));
+      pdf.setDescription(tag);
+    }
+    if (b.logText) {
+      logf = folder.createFile(Utilities.newBlob(b.logText, 'text/plain', base + '_lowerlayer.log'));
+      logf.setDescription(tag);
+    }
 
     // CD_Runs (upsert by Run ID + Device ID)
     var sh = sheet_(SHEETS.CD_RUNS);
@@ -240,8 +253,16 @@ function syncCd_(b) {
       num_(r.passed), num_(r.failed), num_(r.successPct), num_(r.avgConnectMs), num_(r.minConnectMs), num_(r.maxConnectMs),
       num_(r.avgIpv4Ms), num_(r.avgIpv6Ms), num_(r.avgPing4Ms), num_(r.avgPing6Ms), num_(r.ping4LossPct), num_(r.ping6LossPct),
       r.topReason || '', r.config || '', r.stoppedReason || '',
-      raw ? '=HYPERLINK("' + raw.getUrl() + '","raw.json")' : '', new Date()
+      raw ? '=HYPERLINK("' + raw.getUrl() + '","raw.json")' : '', new Date(),
+      r.ontModel || '', r.ontFirmware || '', r.ontSerial || '', r.connectRatio || '', r.ipv4Ratio || '', r.ping4Ratio || '',
+      r.ipv6Ratio || '', r.ping6Ratio || '', r.logCapture || '',
+      pdf ? '=HYPERLINK("' + pdf.getUrl() + '","report.pdf")' : '',
+      logf ? '=HYPERLINK("' + logf.getUrl() + '","lowerlayer.log")' : ''
     ];
+    if (sh.getLastColumn() < row.length) {
+      ensureCols_(sh, row.length);
+      sh.getRange(1, 1, 1, CD_RUN_HEADERS.length).setValues([CD_RUN_HEADERS]);
+    }
     var at = findRow2_(sh, r.runId, r.deviceId);
     if (at > 0) sh.getRange(at, 1, 1, row.length).setValues([row]);
     else sh.appendRow(row);
@@ -264,7 +285,8 @@ function syncCd_(b) {
     if (rows.length) it.getRange(it.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
 
     log_('sync_cd', r.runId, r.deviceName, 'OK', rows.length + ' iterations · ' + r.successPct + '% pass');
-    return { ok: true, message: 'Saved ' + rows.length + ' iterations for ' + r.deviceName, rawUrl: raw ? raw.getUrl() : '' };
+    return { ok: true, message: 'Saved ' + rows.length + ' iterations for ' + r.deviceName, rawUrl: raw ? raw.getUrl() : '',
+      pdfUrl: pdf ? pdf.getUrl() : '', logUrl: logf ? logf.getUrl() : '' };
   } finally {
     lock.releaseLock();
   }
@@ -340,7 +362,7 @@ function hash_(id, pw) {
 
 function ensureSetup_(force) {
   var props = PropertiesService.getScriptProperties();
-  if (!force && props.getProperty('SETUP_V') === '3') return;
+  if (!force && props.getProperty('SETUP_V') === '4') return;
   var ss = ss_();
 
   var sessions = makeSheet_(SHEETS.SESSIONS, SESSION_HEADERS, '#1E3A8A');
@@ -408,7 +430,7 @@ function ensureSetup_(force) {
   var def = ss.getSheetByName('Sheet1');
   if (def && def.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(def);
 
-  props.setProperty('SETUP_V', '3');
+  props.setProperty('SETUP_V', '4');
 }
 
 function makeSheet_(name, headers, color) {

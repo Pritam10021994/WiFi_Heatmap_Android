@@ -9,6 +9,8 @@ import com.marquis.wifitest.protocol.CdDiagnosis
 import com.marquis.wifitest.protocol.CdIteration
 import com.marquis.wifitest.protocol.CdRun
 import com.marquis.wifitest.protocol.CdStage
+import com.marquis.wifitest.protocol.LowerLayerLog
+import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.PingStats
 import com.marquis.wifitest.protocol.Proto
 import com.marquis.wifitest.protocol.SlaveState
@@ -44,7 +46,8 @@ class CdRunStore(context: Context) {
     }
     fun all(): List<CdRun> = (dir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray())
         .mapNotNull { Proto.decodeRun(it.readText()) }.sortedByDescending { it.startedAt }
-    fun delete(id: String) { File(dir, "$id.json").delete() }
+    fun delete(id: String) { File(dir, "$id.json").delete(); logFile(id).delete() }
+    fun logFile(id: String) = File(dir, "$id.log")
 }
 
 data class CdUi(
@@ -91,11 +94,24 @@ class CdEngine(
 
     fun saveConfig(c: CdConfig) { settings.cdConfigJson = Proto.json.encodeToString(CdConfig.serializer(), c) }
 
+    private val ontPrefs = context.getSharedPreferences("cd_ont", Context.MODE_PRIVATE)
+    fun loadOnt(): OntInfo = ontPrefs.getString("ont", null)
+        ?.let { runCatching { Proto.json.decodeFromString(OntInfo.serializer(), it) }.getOrNull() } ?: OntInfo()
+    fun saveOnt(o: OntInfo) { ontPrefs.edit().putString("ont", Proto.json.encodeToString(OntInfo.serializer(), o)).apply() }
+
+    @Volatile private var logs: LogCapture? = null
+
     private fun setPhase(p: String, endsAt: Long = 0) =
         _ui.update { it.copy(phase = p, phaseStartedAt = System.currentTimeMillis(), phaseEndsAt = endsAt) }
 
     /** Returns an error message, or null when the run started. */
-    fun start(config: CdConfig, source: String = "Standalone", runId: String = newRunId(), tester: String = ""): String? {
+    fun start(
+        config: CdConfig,
+        source: String = "Standalone",
+        runId: String = newRunId(),
+        tester: String = "",
+        ont: OntInfo = loadOnt(),
+    ): String? {
         if (job?.isActive == true) return "A test is already running"
         val cfg = config.sanitized()
         val base = link.brief()
@@ -115,6 +131,8 @@ class CdEngine(
             config = cfg,
             baseline = base,
             startedAt = System.currentTimeMillis(),
+            ont = ont,
+            logCapture = if (LogCapture.permitted(context)) "ON (READ_LOGS granted)" else "OFF – grant READ_LOGS via adb to capture",
         )
         store.save(run)
         _ui.value = CdUi(SlaveState.STARTING, runId, 0, cfg.iterations, "Starting", System.currentTimeMillis(), run = run)
@@ -155,6 +173,10 @@ class CdEngine(
     private suspend fun execute(run0: CdRun, cfg: CdConfig) {
         var run = run0
         var wifiTouched = false
+        if (LogCapture.permitted(context)) {
+            val lc = LogCapture(store.logFile(run0.runId))
+            if (lc.start()) logs = lc else run = run.copy(logCapture = "OFF – logcat could not be started")
+        }
         try {
             _ui.update { it.copy(state = SlaveState.RUNNING) }
             if (cfg.startDelaySec > 0) {
@@ -165,8 +187,11 @@ class CdEngine(
             while (currentCoroutineContext().isActive && (cfg.iterations == 0 || i <= cfg.iterations)) {
                 _ui.update { it.copy(iteration = i, live = emptyList()) }
                 wifiTouched = true
-                val itn = iterate(i, cfg, run0.baseline.ssid)
+                logs?.mark("ITERATION $i START")
+                val raw = iterate(i, cfg, run0.baseline.ssid)
                 wifiTouched = false
+                logs?.mark("ITERATION $i END ${if (raw.passed) "PASS" else "FAIL ${raw.failStage.label}"}")
+                val itn = attachLogs(raw)
                 run = run.copy(iterations = run.iterations + itn)
                 store.save(run)
                 _ui.update { it.copy(run = run) }
@@ -189,12 +214,28 @@ class CdEngine(
         } finally {
             withContext(NonCancellable) {
                 if (wifiTouched || !link.isEnabled()) link.setEnabled(true)
+                logs?.mark("RUN END – $stopReason")
+                logs?.stop()
+                logs = null
                 run = run.copy(endedAt = System.currentTimeMillis(), stoppedReason = stopReason)
                 store.save(run)
                 _ui.update { it.copy(state = SlaveState.IDLE, phase = stopReason, phaseEndsAt = 0, run = run) }
                 onRunFinished?.invoke(run)
             }
         }
+    }
+
+    /** Adds the exact lower-layer cause (from logcat) to a failed iteration. */
+    private suspend fun attachLogs(itn: CdIteration): CdIteration {
+        val lc = logs ?: return itn
+        if (itn.passed) return itn
+        delay(1500) // let logd deliver the last lines
+        val from = (if (itn.wifiOnAt > 0) itn.wifiOnAt else itn.startedAt) - 300
+        val d = LowerLayerLog.decode(lc.between(from, System.currentTimeMillis()))
+        return itn.copy(
+            logCause = d.cause.ifBlank { "No Wi-Fi/DHCP error lines logged by Android in this window (enable Developer options → Wi-Fi verbose logging for more detail)" },
+            logLines = d.lines,
+        )
     }
 
     // ================================================================================ one iteration
@@ -298,7 +339,7 @@ class CdEngine(
             val nowBrief = link.brief()
             val radioMs = radioOnMs
             return fail(CdStage.CONNECT, reason) {
-                copy(offConfirmMs = offConfirm - offCmd, offHeldMs = offHeld, radioOnMs = radioMs, link = nowBrief)
+                copy(offConfirmMs = offConfirm - offCmd, offHeldMs = offHeld, radioOnMs = radioMs, link = nowBrief, wifiOnAt = onCmd)
             }
         }
         val assoc = assocAt!!
@@ -361,6 +402,20 @@ class CdEngine(
         val net = link.network
         var ping4: PingStats? = null
         var ping6: PingStats? = null
+        /** Waits [secs] while still watching for Android's internet validation. */
+        suspend fun hold(secs: Int, label: String) {
+            if (secs <= 0) return
+            val end = System.currentTimeMillis() + secs * 1000L
+            setPhase(label, end)
+            while (System.currentTimeMillis() < end) {
+                if (validatedAt == null && link.validated()) { validatedAt = System.currentTimeMillis(); tl.add("Android VALIDATED internet") }
+                delay(200)
+            }
+        }
+        if (v4At != null || v6At != null) {
+            tl.add("Wait ${cfg.prePingDelaySec} s before ping")
+            hold(cfg.prePingDelaySec, "IP ready – waiting ${cfg.prePingDelaySec} s before ping")
+        }
         if (v4At != null) {
             setPhase("Ping IPv4 ${cfg.ipv4Target}")
             tl.add("Ping ${cfg.ipv4Target} ×${cfg.pingCount}")
@@ -374,6 +429,10 @@ class CdEngine(
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
         if (v6At != null) {
+            if (v4At != null && cfg.pingGapSec > 0) {
+                tl.add("Gap ${cfg.pingGapSec} s between IPv4 and IPv6 ping")
+                hold(cfg.pingGapSec, "Gap ${cfg.pingGapSec} s before IPv6 ping")
+            }
             setPhase("Ping IPv6 ${cfg.ipv6Target}")
             tl.add("Ping ${cfg.ipv6Target} ×${cfg.pingCount}")
             val p = runInterruptible(Dispatchers.IO) {
@@ -385,6 +444,8 @@ class CdEngine(
             if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING6; reason = r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
+        if (validatedAt == null && link.validated()) { validatedAt = System.currentTimeMillis(); tl.add("Android VALIDATED internet") }
+        if (validatedAt == null) warnings += "Android did not mark the Wi-Fi network VALIDATED (no internet per Android's connectivity check)"
         tl.add(if (stage == CdStage.NONE) "PASS" else "FAIL at ${stage.label}")
 
         return CdIteration(
@@ -410,6 +471,7 @@ class CdEngine(
             ping6 = ping6,
             timeline = tl.events.toList(),
             endedAt = System.currentTimeMillis(),
+            wifiOnAt = onCmd,
         )
     }
 

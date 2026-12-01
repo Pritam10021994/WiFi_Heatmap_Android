@@ -77,7 +77,7 @@ object Exporters {
         sb.append('\n')
         sb.append("Point,X (norm),Y (norm),Avg RSSI (dBm),Min,Max,Median,Std Dev,Samples,Quality,Avg Link (Mbps),Channel,Freq (MHz),BSSID,Roamed,Captured At,")
         sb.append("Cell RAT,Cell PCI,Cell ARFCN,Cell Band,RSRP,RSRQ,SINR,")
-        sb.append("DL (Mbps),UL (Mbps),DL peak,UL peak,Throughput server,Streams,Seconds,Throughput error\n")
+        sb.append("DL (Mbps),UL (Mbps),DL peak,UL peak,Throughput server,Streams,Seconds,Throughput error,Ping (ms),Jitter (ms),Wi-Fi PHY (Mbps),DL bytes,UL bytes\n")
         for (p in s.points.sortedBy { it.index }) {
             val cell = p.cell
             val row = listOf(
@@ -90,6 +90,7 @@ object Exporters {
                 cell?.rat ?: "", cell?.pci ?: "", cell?.arfcn ?: "", cell?.band ?: "", cell?.rsrp ?: "", cell?.rsrq ?: "", cell?.sinr ?: "",
                 p.dlMbps ?: "", p.ulMbps ?: "", p.dlPeakMbps ?: "", p.ulPeakMbps ?: "", p.tputServer,
                 p.tputStreams.takeIf { it > 0 } ?: "", p.tputSeconds.takeIf { it > 0 } ?: "", p.tputError,
+                p.pingMs ?: "", p.jitterMs ?: "", p.phyMbps.takeIf { it > 0 } ?: "", p.dlBytes.takeIf { it > 0 } ?: "", p.ulBytes.takeIf { it > 0 } ?: "",
             )
             sb.append(row.joinToString(",") { csvCell(it) }).append('\n')
         }

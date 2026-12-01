@@ -95,7 +95,7 @@ data class Heartbeat(val ts: Long = 0) : Msg()
 /** master → slave: start Test Case 3 with this plan. */
 @Serializable
 @SerialName("cmd_start")
-data class CmdStart(val runId: String, val config: CdConfig, val source: String = "Master") : Msg()
+data class CmdStart(val runId: String, val config: CdConfig, val source: String = "Master", val ont: OntInfo = OntInfo()) : Msg()
 
 @Serializable
 @SerialName("cmd_stop")

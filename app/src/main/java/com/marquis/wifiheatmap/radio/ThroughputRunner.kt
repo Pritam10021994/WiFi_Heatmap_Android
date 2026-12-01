@@ -8,6 +8,9 @@ import android.net.wifi.WifiManager
 import com.marquis.wifiheatmap.data.AppSettings
 import com.marquis.wifitest.protocol.Beacon
 import com.marquis.wifitest.protocol.BeaconListener
+import com.marquis.wifitest.protocol.OoklaSpeedtest
+import com.marquis.wifitest.protocol.SpeedtestConfig
+import java.net.HttpURLConnection
 import com.marquis.wifitest.protocol.ThroughputClient
 import com.marquis.wifitest.protocol.ThroughputResult
 import com.marquis.wifitest.protocol.TputDirection
@@ -80,6 +83,8 @@ data class TputOutcome(
     val ul: ThroughputResult?,
     val server: String,
     val error: String,
+    val pingMs: Double? = null,
+    val jitterMs: Double? = null,
 )
 
 /** Test Case 2 – measures throughput at the current point, always over the Wi-Fi network. */
@@ -95,6 +100,26 @@ class ThroughputRunner(context: Context) {
             "DOWN" -> listOf(TputDirection.DOWN)
             "UP" -> listOf(TputDirection.UP)
             else -> listOf(TputDirection.DOWN, TputDirection.UP)
+        }
+
+        if (settings.tputMode == "OOKLA") {
+            val cfg = SpeedtestConfig(
+                host = settings.ooklaHost, name = settings.ooklaName,
+                dlSeconds = settings.ooklaDlSeconds, gapSeconds = settings.ooklaGapSeconds, ulSeconds = settings.ooklaUlSeconds,
+                streams = streams,
+                doDownload = settings.tputDirection != "UP", doUpload = settings.tputDirection != "DOWN",
+            )
+            val test = OoklaSpeedtest(
+                cfg,
+                open = { url -> net.openConnection(url) as HttpURLConnection },
+                socketFactory = net.socketFactory,
+                resolve = { h -> net.getAllByName(h).first() },
+            )
+            val r = coroutineScope {
+                val guard = launch { try { awaitCancellation() } finally { test.cancel() } }
+                try { runInterruptible { test.run { phase, mbps -> onProgress(phase, mbps) } } } finally { guard.cancel() }
+            }
+            return@withContext TputOutcome(r.dl, r.ul, "Ookla · ${r.server}", r.error, r.pingMs, r.jitterMs)
         }
 
         if (settings.tputMode == "INTERNET") {
@@ -116,6 +141,13 @@ class ThroughputRunner(context: Context) {
             host = m.first
             port = m.second.tputPort
         }
+        // a server on this same phone would loop back inside the phone (Gbps numbers, never touches Wi-Fi)
+        val ownIps = runCatching {
+            app.getSystemService(ConnectivityManager::class.java).getLinkProperties(net)?.linkAddresses?.mapNotNull { it.address.hostAddress }
+        }.getOrNull().orEmpty() + listOf("127.0.0.1", "localhost")
+        if (host in ownIps) return@withContext TputOutcome(null, null, "LAN $host:$port",
+            "Throughput server $host is THIS phone (Master app running here) – traffic would loop back inside the phone. " +
+                "Run the Master on another device or use Ookla mode")
         val res = LinkedHashMap<TputDirection, ThroughputResult>()
         for (d in dirs) {
             val client = ThroughputClient(host, port, net.socketFactory)

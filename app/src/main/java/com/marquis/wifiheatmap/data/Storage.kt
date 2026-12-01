@@ -157,10 +157,30 @@ class AppSettings(context: Context) {
 
     // ---------------------------------------------------------------- Test Case 2 – throughput per point
 
-    /** "LAN" (WTH1 server: Master app or tools/wifi_test_server.py), "INTERNET" (speed.cloudflare.com) or "OFF". */
+    /** "OOKLA" (Ookla server, default Airtel Gurgaon), "LAN" (WTH1 server: Master app / wifi_test_server.py) or "OFF". */
     var tputMode: String
-        get() = p.getString("tputMode", "LAN") ?: "LAN"
-        set(v) = p.edit().putString("tputMode", v).apply()
+        get() = p.getString("tputMode2", "OOKLA") ?: "OOKLA"
+        set(v) = p.edit().putString("tputMode2", v).apply()
+
+    var ooklaHost: String
+        get() = p.getString("ooklaHost", null) ?: com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_HOST
+        set(v) = p.edit().putString("ooklaHost", v.trim()).apply()
+
+    var ooklaName: String
+        get() = p.getString("ooklaName", null) ?: com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_NAME
+        set(v) = p.edit().putString("ooklaName", v.trim()).apply()
+
+    var ooklaDlSeconds: Int
+        get() = p.getInt("ooklaDl", 30)
+        set(v) = p.edit().putInt("ooklaDl", v.coerceIn(5, 60)).apply()
+
+    var ooklaGapSeconds: Int
+        get() = p.getInt("ooklaGap", 5)
+        set(v) = p.edit().putInt("ooklaGap", v.coerceIn(0, 60)).apply()
+
+    var ooklaUlSeconds: Int
+        get() = p.getInt("ooklaUl", 30)
+        set(v) = p.edit().putInt("ooklaUl", v.coerceIn(5, 60)).apply()
 
     /** Blank = auto-discover a Master app on the ONT LAN. */
     var tputHost: String

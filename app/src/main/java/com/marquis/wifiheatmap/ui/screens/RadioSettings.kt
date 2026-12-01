@@ -158,6 +158,11 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     var tSecs by remember { mutableIntStateOf(vm.settings.tputSeconds) }
     var tStreams by remember { mutableIntStateOf(vm.settings.tputStreams) }
     var tDir by remember { mutableStateOf(vm.settings.tputDirection) }
+    var oHost by remember { mutableStateOf(vm.settings.ooklaHost) }
+    var oName by remember { mutableStateOf(vm.settings.ooklaName) }
+    var oDl by remember { mutableIntStateOf(vm.settings.ooklaDlSeconds) }
+    var oGap by remember { mutableIntStateOf(vm.settings.ooklaGapSeconds) }
+    var oUl by remember { mutableIntStateOf(vm.settings.ooklaUlSeconds) }
 
     Scaffold(containerColor = Brand.Bg, topBar = { AppBar("Settings", null, onBack) }) { pad ->
         Column(
@@ -212,15 +217,39 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                     color = Brand.Muted, fontSize = 12.sp)
                 Spacer(Modifier.height(8.dp))
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    listOf("LAN" to "LAN server", "INTERNET" to "Internet", "OFF" to "Off").forEachIndexed { i, (k, l) ->
+                    listOf("OOKLA" to "Ookla", "LAN" to "LAN server", "OFF" to "Off").forEachIndexed { i, (k, l) ->
                         SegmentedButton(selected = tMode == k, onClick = { tMode = k; vm.settings.tputMode = k },
                             shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(l) }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 when (tMode) {
+                    "OOKLA" -> {
+                        Text("Ookla speedtest server (HTTP port 8080). Download for the DL time, wait the gap, then upload.",
+                            color = Brand.Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(oHost, { oHost = it; vm.settings.ooklaHost = it }, label = { Text("Server host:port") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(oName, { oName = it; vm.settings.ooklaName = it }, label = { Text("Server name") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        androidx.compose.material3.TextButton(onClick = {
+                            oHost = com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_HOST; vm.settings.ooklaHost = oHost
+                            oName = com.marquis.wifitest.protocol.SpeedtestConfig.DEFAULT_NAME; vm.settings.ooklaName = oName
+                        }) { Text("Reset to Bharti Airtel – Gurgaon") }
+                        Text("Download: $oDl s", fontSize = 14.sp)
+                        androidx.compose.material3.Slider(value = oDl.toFloat(), onValueChange = { oDl = it.toInt(); vm.settings.ooklaDlSeconds = oDl },
+                            valueRange = 5f..60f, steps = 10)
+                        Text("Gap before upload: $oGap s", fontSize = 14.sp)
+                        androidx.compose.material3.Slider(value = oGap.toFloat(), onValueChange = { oGap = it.toInt(); vm.settings.ooklaGapSeconds = oGap },
+                            valueRange = 0f..30f, steps = 29)
+                        Text("Upload: $oUl s", fontSize = 14.sp)
+                        androidx.compose.material3.Slider(value = oUl.toFloat(), onValueChange = { oUl = it.toInt(); vm.settings.ooklaUlSeconds = oUl },
+                            valueRange = 5f..60f, steps = 10)
+                    }
                     "LAN" -> {
-                        Text("Measures the ONT Wi-Fi link only. Server = Master app (auto-found) or tools/wifi_test_server.py on a PC wired to the ONT.",
+                        Text("WTH1 server on the ONT LAN – Master app on ANOTHER device, or tools/wifi_test_server.py on a PC wired to the ONT. " +
+                            "Never run the Master on the phone being tested.",
                             color = Brand.Muted, fontSize = 12.sp)
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -229,9 +258,10 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                             OutlinedTextField(tPort, { v -> tPort = v.filter { it.isDigit() }.take(5); tPort.toIntOrNull()?.let { vm.settings.tputPort = it } },
                                 label = { Text("Port") }, singleLine = true, modifier = Modifier.width(96.dp))
                         }
+                        Text("Duration per direction: $tSecs s", fontSize = 14.sp)
+                        androidx.compose.material3.Slider(value = tSecs.toFloat(), onValueChange = { tSecs = it.toInt(); vm.settings.tputSeconds = tSecs },
+                            valueRange = 3f..30f, steps = 26)
                     }
-                    "INTERNET" -> Text("HTTP test to speed.cloudflare.com – end-to-end through the ONT WAN (includes ISP limits).",
-                        color = Brand.Muted, fontSize = 12.sp)
                     else -> Text("Only RSSI is captured at each point.", color = Brand.Muted, fontSize = 12.sp)
                 }
                 if (tMode != "OFF") {
@@ -244,12 +274,10 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("Duration per direction: $tSecs s", fontSize = 14.sp)
-                    androidx.compose.material3.Slider(value = tSecs.toFloat(), onValueChange = { tSecs = it.toInt(); vm.settings.tputSeconds = tSecs },
-                        valueRange = 3f..30f, steps = 26)
-                    Text("Parallel TCP streams: $tStreams", fontSize = 14.sp)
+                    Text("Parallel TCP connections: $tStreams", fontSize = 14.sp)
                     androidx.compose.material3.Slider(value = tStreams.toFloat(), onValueChange = { tStreams = it.toInt(); vm.settings.tputStreams = tStreams },
                         valueRange = 1f..16f, steps = 14)
+                    Text("Results higher than the phone's Wi-Fi PHY rate are rejected automatically.", color = Brand.Muted, fontSize = 11.sp)
                 }
             }
 

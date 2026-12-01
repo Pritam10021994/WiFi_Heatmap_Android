@@ -29,6 +29,13 @@ import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.foundation.text.selection.SelectionContainer
+import com.marquis.wifiheatmap.cd.LogCapture
+import com.marquis.wifitest.protocol.CdReport
+import com.marquis.wifitest.protocol.OntInfo
+import com.marquis.wifitest.protocol.events
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -130,35 +137,75 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(busy) { while (busy) { now = System.currentTimeMillis(); delay(250) } }
 
+    fun baseName(run: CdRun) = "WiFi_ConnDisc_${run.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${run.runId}"
+    fun pdfOf(run: CdRun) = CdReport.pdf(listOf(run), "Wi-Fi Connect-Disconnect Test Report", "ONT WiFi Heatmap (tester)")
+
     fun export(run: CdRun, share: Boolean) {
         scope.launch {
-            val name = "WiFi_ConnDisc_${run.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${run.runId}.csv"
+            val name = baseName(run)
             val csv = CdExport.runCsv(run)
             if (share) {
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        val f = File(File(ctx.cacheDir, "exports").apply { mkdirs() }, name).apply { writeText(csv) }
-                        Exporters.shareFiles(ctx, listOf(f), "Wi-Fi connect-disconnect – ${run.runId}")
+                        val dir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+                        val files = mutableListOf(
+                            File(dir, "$name.csv").apply { writeText(csv) },
+                            File(dir, "$name.pdf").apply { writeBytes(pdfOf(run)) },
+                        )
+                        rt.store.logFile(run.runId).takeIf { it.exists() && it.length() > 0 }
+                            ?.let { lf -> files += File(dir, "$name.log").also { lf.copyTo(it, overwrite = true) } }
+                        Exporters.shareFiles(ctx, files, "Wi-Fi connect-disconnect – ${run.runId}")
                     }
                 }.onFailure { vm.toast("Share failed: ${it.message}") }
             } else {
-                val saved = withContext(Dispatchers.IO) { Exporters.saveText(ctx, name, "text/csv", csv) }
+                val saved = withContext(Dispatchers.IO) { Exporters.saveText(ctx, "$name.csv", "text/csv", csv) }
                 vm.toast(saved?.let { "CSV saved to ${it.where}" } ?: "CSV export failed – use Share")
             }
+        }
+    }
+
+    fun exportPdf(run: CdRun) {
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { pdfOf(run) }.getOrNull()?.let { b ->
+                    Exporters.saveToDownloads(ctx, "${baseName(run)}.pdf", "application/pdf") { it.write(b) }
+                }
+            }
+            vm.toast(saved?.let { "PDF report saved to ${it.where}" } ?: "PDF export failed – use Share")
+        }
+    }
+
+    fun exportLog(run: CdRun) {
+        scope.launch {
+            val f = rt.store.logFile(run.runId)
+            if (!f.exists() || f.length() == 0L) { vm.toast("No lower-layer log for this run – grant READ_LOGS first"); return@launch }
+            val saved = withContext(Dispatchers.IO) {
+                Exporters.saveToDownloads(ctx, "${baseName(run)}.log", "text/plain") { o -> f.inputStream().use { it.copyTo(o) } }
+            }
+            vm.toast(saved?.let { "Log saved to ${it.where}" } ?: "Log export failed – use Share")
         }
     }
 
     fun sync(run: CdRun) {
         if (vm.settings.scriptUrl.isBlank()) { vm.toast("Add the Apps Script URL in Settings first"); return }
         scope.launch {
-            val r = SyncClient(vm.settings.scriptUrl, vm.settings.apiKey).syncCdRun(run)
+            val (pdf, log) = withContext(Dispatchers.IO) {
+                runCatching { pdfOf(run) }.getOrNull() to
+                    rt.store.logFile(run.runId).takeIf { it.exists() }?.let { runCatching { it.readText() }.getOrNull() }
+            }
+            val r = SyncClient(vm.settings.scriptUrl, vm.settings.apiKey).syncCdRun(run, pdf, log)
             if (r.ok) {
                 withContext(Dispatchers.IO) { rt.store.save(run.copy(synced = true)) }
                 history = withContext(Dispatchers.IO) { rt.store.all() }
             }
-            vm.toast(if (r.ok) "Synced ${run.runId} → CD_Runs / CD_Iterations" else "Sync failed: ${r.message}")
+            vm.toast(if (r.ok) "Synced ${run.runId} → CD_Runs / CD_Iterations (+ PDF & log on Drive)" else "Sync failed: ${r.message}")
         }
     }
+
+    var ont by remember { mutableStateOf(rt.engine.loadOnt()) }
+    fun setOnt(o: OntInfo) { ont = o; rt.engine.saveOnt(o) }
+    var logsOk by remember { mutableStateOf(LogCapture.permitted(ctx)) }
+    LaunchedEffect(Unit) { while (true) { logsOk = LogCapture.permitted(ctx); delay(3000) } }
 
     Scaffold(containerColor = Brand.Bg, topBar = { AppBar("Connect–Disconnect", "Test Case 3 · Wi-Fi auto-reconnect + IPv4/IPv6 ping", onBack) }) { pad ->
         LazyColumn(
@@ -212,6 +259,11 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                         NumField("Pings", cfg.pingCount, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(pingCount = it)) }
                     }
                     Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumField("Wait before ping (s)", cfg.prePingDelaySec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(prePingDelaySec = it)) }
+                        NumField("IPv4→IPv6 ping gap (s)", cfg.pingGapSec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(pingGapSec = it)) }
+                    }
+                    Spacer(Modifier.height(6.dp))
                     OutlinedTextField(cfg.ipv4Target, { setCfg(cfg.copy(ipv4Target = it.trim())) }, label = { Text("IPv4 ping target") },
                         singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(6.dp))
@@ -223,6 +275,38 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                             Text("Off = missing IPv6 is only a warning", color = Brand.Muted, fontSize = 12.sp)
                         }
                         Switch(cfg.requireIpv6, { setCfg(cfg.copy(requireIpv6 = it)) }, enabled = !busy)
+                    }
+                }
+            }
+
+            item {
+                SectionCard(title = "ONT DETAILS (GO INTO CSV / PDF / SHEET)") {
+                    OutlinedTextField(ont.model, { setOnt(ont.copy(model = it)) }, label = { Text("ONT model") },
+                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(ont.firmware, { setOnt(ont.copy(firmware = it)) }, label = { Text("ONT firmware") },
+                            singleLine = true, enabled = !busy, modifier = Modifier.weight(1f))
+                        OutlinedTextField(ont.serial, { setOnt(ont.copy(serial = it)) }, label = { Text("Serial (optional)") },
+                            singleLine = true, enabled = !busy, modifier = Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Dot(if (logsOk) Brand.Green else Brand.Amber)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (logsOk) "Lower-layer log capture: ON" else "Lower-layer log capture: OFF", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    Text(
+                        if (logsOk) "wpa_supplicant / Wi-Fi / DHCP / NetworkMonitor lines are saved per run (.log) and the exact cause is added to failed iterations."
+                        else "To get the exact 802.11 / DHCP cause for failures, connect the phone to a PC once and run:",
+                        color = Brand.Muted, fontSize = 12.sp,
+                    )
+                    if (!logsOk) {
+                        SelectionContainer {
+                            Text(LogCapture.GRANT_CMD, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Brand.Cyan,
+                                modifier = Modifier.padding(top = 4.dp).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF0A0F1C)).padding(8.dp))
+                        }
+                        Text("Then restart the app. (Developer options → Wi-Fi verbose logging gives even more detail.)", color = Brand.Muted, fontSize = 11.sp)
                     }
                 }
             }
@@ -266,14 +350,14 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                         } else {
                             Text("Step 2 → 5 per iteration", fontWeight = FontWeight.Bold)
                             Text(
-                                "Wi-Fi OFF ${cfg.offSeconds}s → ON → auto-connect to \"${brief.ssid.ifBlank { "current SSID" }}\" → IPv4 + IPv6 → ping ${cfg.ipv4Target} then ${cfg.ipv6Target}",
+                                "Wi-Fi OFF ${cfg.offSeconds}s → ON → auto-connect to \"${brief.ssid.ifBlank { "current SSID" }}\" → IPv4 + IPv6 → wait ${cfg.prePingDelaySec}s → ping ${cfg.ipv4Target} → gap ${cfg.pingGapSec}s → ping ${cfg.ipv6Target}",
                                 color = Brand.Muted, fontSize = 13.sp,
                             )
                             if (ui.message.isNotBlank()) Text(ui.message, color = Brand.Amber, fontSize = 12.sp)
                             Spacer(Modifier.height(10.dp))
                             Button(
                                 onClick = {
-                                    val err = rt.engine.start(cfg, tester = vm.user.value ?: "")
+                                    val err = rt.engine.start(cfg, tester = vm.user.value ?: "", ont = ont)
                                     if (err != null) vm.toast(err) else selectedId = null
                                 },
                                 enabled = brief.connected,
@@ -289,7 +373,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
 
             // ---------------------------------------------------------------- summary of shown run
             shown?.let { run ->
-                item { RunSummaryCard(run, onCsv = { export(run, false) }, onShare = { export(run, true) }, onSync = { sync(run) }) }
+                item { RunSummaryCard(run, onCsv = { export(run, false) }, onPdf = { exportPdf(run) }, onLog = { exportLog(run) }, onShare = { export(run, true) }, onSync = { sync(run) }) }
                 items(run.iterations.reversed(), key = { "${run.runId}-${it.index}" }) { itn -> IterationCard(itn) }
             }
 
@@ -384,8 +468,9 @@ private fun NumField(label: String, value: Int, enabled: Boolean, modifier: Modi
 }
 
 @Composable
-private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onShare: () -> Unit, onSync: () -> Unit) {
+private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onPdf: () -> Unit, onLog: () -> Unit, onShare: () -> Unit, onSync: () -> Unit) {
     val s = run.summary()
+    val e = run.iterations.events()
     SectionCard(title = "RESULT · ${run.runId}") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Stat("Pass", "${s.passed}/${s.done}", Brand.Green, Modifier.weight(1f))
@@ -400,7 +485,14 @@ private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onShare: () -> Unit, o
                 Brand.Cyan, Modifier.weight(1f))
         }
         Spacer(Modifier.height(8.dp))
-        KeyValue("Device", "${run.deviceName} · Android ${run.android}")
+        KeyValue("Iterations performed", "${e.iterations}")
+        KeyValue("IPv4 address pass/fail", e.ipv4.text())
+        KeyValue("IPv4 ping pass/fail", e.ping4.text())
+        KeyValue("IPv6 address pass/fail", e.ipv6.text())
+        KeyValue("IPv6 ping pass/fail", e.ping6.text())
+        KeyValue("Device", "${run.deviceName} · ${run.deviceModel} · Android ${run.android}")
+        if (run.ont.model.isNotBlank()) KeyValue("ONT", listOf(run.ont.model, run.ont.firmware, run.ont.serial).filter { it.isNotBlank() }.joinToString(" · "))
+        if (run.logCapture.isNotBlank()) KeyValue("Lower-layer logs", run.logCapture)
         KeyValue("SSID / band", "${run.baseline.ssid} · ${run.baseline.band} Ch ${run.baseline.channel}")
         KeyValue("Auto-connect min / max", "${ms(s.minConnectMs)} / ${ms(s.maxConnectMs)}")
         KeyValue("Ping loss v4 / v6", "${s.ping4LossPct ?: "—"}% / ${s.ping6LossPct ?: "—"}%")
@@ -415,8 +507,17 @@ private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onShare: () -> Unit, o
             FilledTonalButton(onClick = onCsv, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Rounded.GridOn, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("CSV")
             }
+            FilledTonalButton(onClick = onPdf, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Rounded.PictureAsPdf, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("PDF")
+            }
+            FilledTonalButton(onClick = onLog, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Rounded.Description, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Log")
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = onShare, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Rounded.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Share")
+                Icon(Icons.Rounded.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Share all")
             }
             FilledTonalButton(onClick = onSync, enabled = run.endedAt > 0, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Rounded.CloudUpload, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text(if (run.synced) "Re-sync" else "Sync")
@@ -471,6 +572,9 @@ private fun IterationCard(itn: CdIteration) {
                 Spacer(Modifier.height(6.dp))
                 Text("Reason: ${itn.reason}", color = Brand.Red, fontSize = 12.sp)
             }
+            if (itn.logCause.isNotBlank()) {
+                Text("Lower-layer: ${itn.logCause}", color = Brand.Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
             itn.warnings.forEach { w -> Text("⚠ $w", color = Brand.Amber, fontSize = 11.sp) }
             AnimatedVisibility(open) {
                 Column(Modifier.padding(top = 8.dp)) {
@@ -480,7 +584,13 @@ private fun IterationCard(itn: CdIteration) {
                     KeyValue("Radio ON", ms(itn.radioOnMs))
                     KeyValue("IPv4 after association", ms(itn.ipv4AfterAssocMs))
                     KeyValue("IPv6 after association", ms(itn.ipv6AfterAssocMs))
-                    KeyValue("Validated", ms(itn.validatedMs))
+                    KeyValue("Internet validated (Android)", ms(itn.validatedMs))
+                    if (itn.logLines.isNotEmpty()) {
+                        Text("Lower-layer log evidence", color = Brand.Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF0A0F1C)).padding(8.dp)) {
+                            itn.logLines.forEach { Text(it, fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = Brand.Muted) }
+                        }
+                    }
                     KeyValue("IPv4", itn.link.ipv4)
                     KeyValue("IPv6", CdDiagnosis.globalIpv6(itn.link.ipv6).joinToString(" "))
                     KeyValue("BSSID / Ch", "${itn.link.bssid} / ${itn.link.channel}")

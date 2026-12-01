@@ -45,6 +45,8 @@ import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import com.marquis.wifitest.protocol.OntInfo
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Vibration
@@ -370,6 +372,8 @@ private fun TimersTab(hub: MasterHub) {
     var stagger by remember { mutableIntStateOf(hub.settings.staggerSec) }
     var oneShot by remember { mutableIntStateOf(hub.settings.oneShotOffSec) }
     fun set(c: CdConfig) { cfg = c; hub.settings.config = c }
+    var ont by remember { mutableStateOf(hub.settings.ont) }
+    fun setOnt(o: OntInfo) { ont = o; hub.settings.ont = o }
     LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Test Case 3 plan sent to the selected slaves", fontWeight = FontWeight.Bold) }
         item { Num("Wi-Fi OFF duration per iteration (s)", cfg.offSeconds) { set(cfg.copy(offSeconds = it)) } }
@@ -378,6 +382,8 @@ private fun TimersTab(hub: MasterHub) {
         item { Num("Auto-connect timeout (s)", cfg.connectTimeoutSec) { set(cfg.copy(connectTimeoutSec = it)) } }
         item { Num("IPv4/IPv6 timeout (s)", cfg.ipTimeoutSec) { set(cfg.copy(ipTimeoutSec = it)) } }
         item { Num("Pings per family", cfg.pingCount) { set(cfg.copy(pingCount = it)) } }
+        item { Num("Wait after IPv4/IPv6 obtained, before ping (s)", cfg.prePingDelaySec) { set(cfg.copy(prePingDelaySec = it)) } }
+        item { Num("Gap between IPv4 and IPv6 ping (s)", cfg.pingGapSec) { set(cfg.copy(pingGapSec = it)) } }
         item {
             OutlinedTextField(cfg.ipv4Target, { set(cfg.copy(ipv4Target = it.trim())) }, label = { Text("IPv4 ping target") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth())
@@ -391,6 +397,17 @@ private fun TimersTab(hub: MasterHub) {
                 Text("IPv6 mandatory for PASS", Modifier.weight(1f))
                 Switch(cfg.requireIpv6, { set(cfg.copy(requireIpv6 = it)) })
             }
+        }
+        item { HorizontalDivider(color = C.Outline) }
+        item { Text("ONT under test (printed in CSV / PDF / Sheet)", fontWeight = FontWeight.Bold) }
+        item {
+            OutlinedTextField(ont.model, { setOnt(ont.copy(model = it)) }, label = { Text("ONT model") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        }
+        item {
+            OutlinedTextField(ont.firmware, { setOnt(ont.copy(firmware = it)) }, label = { Text("ONT firmware") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        }
+        item {
+            OutlinedTextField(ont.serial, { setOnt(ont.copy(serial = it)) }, label = { Text("ONT serial (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         }
         item { HorizontalDivider(color = C.Outline) }
         item { Text("Scheduling", fontWeight = FontWeight.Bold) }
@@ -441,6 +458,16 @@ private fun ResultsTab(hub: MasterHub, toast: (String) -> Unit) {
                         type = "text/csv"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }, "Share CSV"))
                 }, modifier = Modifier.weight(1f)) { Icon(Icons.Rounded.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("CSV") }
+                FilledTonalButton(onClick = {
+                    if (runs.isEmpty()) { toast("No results yet"); return@FilledTonalButton }
+                    scope.launch {
+                        val f = runCatching { withContext(Dispatchers.IO) { hub.pdf(runs) } }.getOrElse { toast("PDF failed: ${it.message}"); return@launch }
+                        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", f)
+                        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                            type = "application/pdf"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }, "Share PDF report"))
+                    }
+                }, modifier = Modifier.weight(1f)) { Icon(Icons.Rounded.PictureAsPdf, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("PDF") }
                 FilledTonalButton(onClick = {
                     syncing = true
                     scope.launch {
@@ -523,6 +550,7 @@ private fun IterRow(itn: CdIteration) {
                 fontSize = 11.sp, color = C.Muted)
         }
         if (itn.reason.isNotBlank()) Text(itn.reason, color = C.Red, fontSize = 11.sp, modifier = Modifier.padding(start = 36.dp))
+        if (itn.logCause.isNotBlank()) Text("Lower-layer: ${itn.logCause}", color = C.Accent, fontSize = 11.sp, modifier = Modifier.padding(start = 36.dp))
     }
 }
 

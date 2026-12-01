@@ -29,6 +29,10 @@ data class CdConfig(
     val requireIpv6: Boolean = true,
     /** Master only: delay before the first iteration (lets the master stagger devices). */
     val startDelaySec: Int = 0,
+    /** Wait after IPv4 + IPv6 are assigned before the first ping. */
+    val prePingDelaySec: Int = 5,
+    /** Gap between the IPv4 ping and the IPv6 ping. */
+    val pingGapSec: Int = 5,
 ) {
     fun sanitized(): CdConfig = copy(
         offSeconds = offSeconds.coerceIn(1, 3600),
@@ -42,13 +46,25 @@ data class CdConfig(
         ipv4Target = ipv4Target.trim().ifBlank { "8.8.8.8" },
         ipv6Target = ipv6Target.trim().ifBlank { "2001:4860:4860::8888" },
         startDelaySec = startDelaySec.coerceIn(0, 86_400),
+        prePingDelaySec = prePingDelaySec.coerceIn(0, 120),
+        pingGapSec = pingGapSec.coerceIn(0, 120),
     )
 
     fun describe(): String =
         "OFF ${offSeconds}s · ${if (iterations == 0) "∞" else iterations.toString()} iter · gap ${gapSeconds}s · " +
-            "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · ping ×$pingCount ($ipv4Target / $ipv6Target)" +
+            "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · wait ${prePingDelaySec}s · ping ×$pingCount " +
+            "($ipv4Target, gap ${pingGapSec}s, $ipv6Target)" +
             (if (requireIpv6) "" else " · IPv6 optional")
 }
+
+/** ONT (device under test) details entered by the tester / Master. */
+@Serializable
+data class OntInfo(
+    val model: String = "",
+    val firmware: String = "",
+    val serial: String = "",
+    val notes: String = "",
+)
 
 /** Snapshot of the Wi-Fi link (Step 1 + after every reconnect). */
 @Serializable
@@ -159,6 +175,12 @@ data class CdIteration(
     val ping6: PingStats? = null,
     val timeline: List<TimelineEvent> = emptyList(),
     val endedAt: Long = 0,
+    /** Epoch ms of the Wi-Fi ON command (start of the reconnect window). */
+    val wifiOnAt: Long = 0,
+    /** Exact cause decoded from Android lower-layer logs (wpa_supplicant / Wi-Fi framework / DHCP / IpClient). */
+    val logCause: String = "",
+    /** The raw log lines that support [logCause]. */
+    val logLines: List<String> = emptyList(),
 )
 
 @Serializable
@@ -179,6 +201,9 @@ data class CdRun(
     val endedAt: Long = 0,
     val stoppedReason: String = "",
     val synced: Boolean = false,
+    val ont: OntInfo = OntInfo(),
+    /** "ON" when Android lower-layer logs were captured for this run, else why not. */
+    val logCapture: String = "",
 )
 
 @Serializable
@@ -233,5 +258,45 @@ fun List<CdIteration>.summary(): CdSummary {
 }
 
 fun CdRun.summary(): CdSummary = iterations.summary()
+
+/** Pass / fail of one event type across iterations; notReached = iteration failed before this step. */
+@Serializable
+data class EventRatio(val pass: Int = 0, val fail: Int = 0, val notReached: Int = 0) {
+    val attempted: Int get() = pass + fail
+    val passPct: Double? get() = if (attempted == 0) null else round1(pass * 100.0 / attempted)
+    fun text(): String = "$pass / $fail" + (passPct?.let { " ($it% pass)" } ?: "") + if (notReached > 0) " · $notReached not reached" else ""
+}
+
+@Serializable
+data class CdEvents(
+    val iterations: Int = 0,
+    val connect: EventRatio = EventRatio(),
+    val ipv4: EventRatio = EventRatio(),
+    val ping4: EventRatio = EventRatio(),
+    val ipv6: EventRatio = EventRatio(),
+    val ping6: EventRatio = EventRatio(),
+    val overall: EventRatio = EventRatio(),
+)
+
+/**
+ * Event ratios for the report. A ping event PASSES when at least one echo reply came back
+ * (loss % is reported separately); an address event passes when the address was assigned in time.
+ */
+fun List<CdIteration>.events(): CdEvents {
+    fun ratio(f: (CdIteration) -> Boolean?): EventRatio {
+        var p = 0; var x = 0; var n = 0
+        forEach { when (f(it)) { true -> p++; false -> x++; null -> n++ } }
+        return EventRatio(p, x, n)
+    }
+    return CdEvents(
+        iterations = size,
+        connect = ratio { if (it.failStage == CdStage.WIFI_OFF) null else it.connectMs != null },
+        ipv4 = ratio { if (it.connectMs == null) null else it.ipv4Ms != null },
+        ping4 = ratio { it.ping4?.let { p -> p.received > 0 } },
+        ipv6 = ratio { if (it.connectMs == null) null else it.ipv6Ms != null },
+        ping6 = ratio { it.ping6?.let { p -> p.received > 0 } },
+        overall = ratio { it.passed },
+    )
+}
 
 internal fun round1(v: Double): Double = kotlin.math.round(v * 10) / 10.0

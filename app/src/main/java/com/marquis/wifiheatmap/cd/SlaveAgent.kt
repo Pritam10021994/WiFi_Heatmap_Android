@@ -197,7 +197,7 @@ class SlaveAgent(
         when (m) {
             is CmdStart -> {
                 _ui.update { it.copy(lastCommand = "Start test (${m.config.describe()})") }
-                val err = engine.start(m.config, m.source, m.runId, tester = m.source)
+                val err = engine.start(m.config, m.source, m.runId, tester = m.source, ont = if (m.ont.model.isNotBlank()) m.ont else engine.loadOnt())
                 c.send(Ack("cmd_start", err == null, err ?: "Started ${m.runId}"))
             }
             is CmdStop -> {

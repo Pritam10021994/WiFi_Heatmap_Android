@@ -137,6 +137,8 @@ class SyncClient(private val url: String, private val apiKey: String) {
                     put("dlMbps", p.dlMbps)
                     put("ulMbps", p.ulMbps)
                     put("tputError", p.tputError)
+                    put("pingMs", p.pingMs)
+                    put("jitterMs", p.jitterMs)
                 })
             })
             heatmap?.let { put("heatmapJpeg", b64(it, 90)) }
@@ -151,8 +153,8 @@ class SyncClient(private val url: String, private val apiKey: String) {
     }.getOrElse { SyncResult(false, it.message ?: "Sync failed") }
 
     /** Test Case 3 run → CD_Runs / CD_Iterations tabs + raw JSON in Drive. */
-    suspend fun syncCdRun(run: CdRun): SyncResult = runCatching {
-        val r = post(CdExport.sheetPayload(run, apiKey))
+    suspend fun syncCdRun(run: CdRun, pdf: ByteArray? = null, logText: String? = null): SyncResult = runCatching {
+        val r = post(CdExport.sheetPayload(run, apiKey, pdf, logText))
         if (r.str("ok") != "true") error(r.str("message").ifBlank { "Sync rejected" })
         SyncResult(true, r.str("message").ifBlank { "Synced" })
     }.getOrElse { SyncResult(false, it.message ?: "Sync failed") }

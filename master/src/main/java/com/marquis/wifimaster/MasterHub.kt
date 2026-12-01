@@ -11,6 +11,8 @@ import com.marquis.wifitest.protocol.Beacon
 import com.marquis.wifitest.protocol.BeaconSender
 import com.marquis.wifitest.protocol.CdConfig
 import com.marquis.wifitest.protocol.CdExport
+import com.marquis.wifitest.protocol.CdReport
+import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.CdIteration
 import com.marquis.wifitest.protocol.CdRun
 import com.marquis.wifitest.protocol.CmdIdentify
@@ -87,6 +89,9 @@ class MasterSettings(context: Context) {
     var throughputServer: Boolean
         get() = p.getBoolean("tputServer", true)
         set(v) = p.edit().putBoolean("tputServer", v).apply()
+    var ont: OntInfo
+        get() = p.getString("ont", null)?.let { runCatching { Proto.json.decodeFromString(OntInfo.serializer(), it) }.getOrNull() } ?: OntInfo()
+        set(v) = p.edit().putString("ont", Proto.json.encodeToString(OntInfo.serializer(), v)).apply()
     var config: CdConfig
         get() = p.getString("config", null)?.let { runCatching { Proto.json.decodeFromString(CdConfig.serializer(), it) }.getOrNull() } ?: CdConfig()
         set(v) = p.edit().putString("config", Proto.json.encodeToString(CdConfig.serializer(), v)).apply()
@@ -298,7 +303,7 @@ class MasterHub private constructor(private val app: Context) {
         val stagger = settings.staggerSec
         ids.forEachIndexed { k, id ->
             val cfg = config.copy(startDelaySec = config.startDelaySec + k * stagger).sanitized()
-            send(id, CmdStart(runId, cfg, "Master: ${settings.name}"))
+            send(id, CmdStart(runId, cfg, "Master: ${settings.name}", settings.ont))
         }
         return runId
     }
@@ -329,6 +334,13 @@ class MasterHub private constructor(private val app: Context) {
         return f
     }
 
+    fun pdf(runs: List<CdRun>): File {
+        val dir = File(app.cacheDir, "exports").apply { mkdirs() }
+        val f = File(dir, "WiFi_ConnDisc_Master_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}.pdf")
+        f.writeBytes(CdReport.pdf(runs, "Wi-Fi Connect-Disconnect – Multi-device Report", "ONT WiFi Master: ${settings.name}"))
+        return f
+    }
+
     private val http by lazy {
         OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(120, TimeUnit.SECONDS).followRedirects(true).build()
     }
@@ -342,7 +354,8 @@ class MasterHub private constructor(private val app: Context) {
         var err = ""
         for (r in runs) {
             try {
-                val body = CdExport.sheetPayload(r, settings.apiKey).toString()
+                val pdf = runCatching { CdReport.pdf(listOf(r), "Wi-Fi Connect-Disconnect Test Report", "ONT WiFi Master: ${settings.name}") }.getOrNull()
+                val body = CdExport.sheetPayload(r, settings.apiKey, pdf).toString()
                 val req = Request.Builder().url(url).post(body.toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
                 http.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()

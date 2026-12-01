@@ -31,7 +31,7 @@ First login in the tester app: **`admin` / `admin@123`** (change it in Settings 
 | 4 | **Place ONT** | Tap a wall/corner — it **snaps to the nearest detected corner or wall** and becomes the Wi-Fi radiating reference point. |
 | 5 | **Measurement points** | Tap to drop **1–50 points** (drag to move, pinch to zoom) or **Auto-place N** points spread across the rooms as a serpentine walking route. |
 | 6 | **Survey** | Walk to the highlighted point → **Capture** samples RSSI at 1 Hz for **10–12 s** (configurable) with live countdown & sparkline; stores avg (mW-domain), min, max, median, σ, link rate, channel, BSSID (roaming flagged) and the serving cell. Auto-advances to the next point. Test **start time** stamped automatically. |
-| 6b | **Throughput (TC2)** | Right after the RSSI window the same point gets a **download + upload throughput test** (3–30 s each, 1–16 parallel TCP streams, first second excluded like `iperf3 -O`). Sockets are **bound to the Wi-Fi network**, so mobile data can never pollute the result. Server: **LAN** = Master app (found automatically) or `tools/wifi_test_server.py` on a wired PC → measures the ONT Wi-Fi link; **Internet** = speed.cloudflare.com → end-to-end through the ONT WAN. |
+| 6b | **Throughput (TC2) – Ookla speedtest** | Right after the RSSI window the same point runs an **Ookla speedtest against _Bharti Airtel – Gurgaon_ (`speedtestggn1.airtel.in:8080`)**: ping/jitter → **Download 30 s** → **5 s gap** → **Upload 30 s** (all editable in *Radio settings*), 4 parallel connections, first 2 s excluded (TCP ramp-up). Every socket is **bound to the Wi-Fi network**, so mobile data never pollutes the result. The real speedtest numbers (DL, UL, ping, jitter, bytes) are stored, then the app moves to the next point. **Sanity guard:** a DL/UL above the Wi-Fi PHY rate is rejected (physically impossible), and the app refuses to measure against itself (the bug that produced the 10 000+ Mbps readings in v1.1 – LAN mode had found a Master app running on the same phone, so traffic looped back inside the phone). *LAN* mode (Master / `tools/wifi_test_server.py`) is still available for Wi-Fi-only tests. |
 | 7 | **Submit data & generate heatmap** | Stamps **completion time**, fits a physical model `RSSI = A − 10·n·log10(d) − W·walls` anchored at the ONT, corrects it with IDW of the residuals, and renders a NetSpot/Ekahau-style map (walls stay visible, grey outside coverage, walk route, dBm labels, ONT badge, colour legend). **Test details card in the lower-right corner.** Shows coverage % ≥ −67 / −75 dBm. When throughput was measured, **download and upload heatmaps** are rendered too (RSSI / ↓ / ↑ toggle). |
 | 8 | **Export** | **JPG** (current map: RSSI, `_DL` or `_UL`), **CSV** (ONT details + point-by-point RSSI and DL/UL Mbps), **PDF** report (summary + all heatmaps + table) → `Downloads/ONT_Heatmaps/`, or *Share* everything. |
 | 9 | **Sync to server** | Manual. Writes the session, every reading (incl. DL/UL), phone model & firmware and ONT details to Google Sheet; saves the heatmap to Drive as **`<ont_model>_<ont_Firmware>_<WiFi_Tech>_Date.jpg`** (+ `_DL.jpg`, `_UL.jpg`, layout and raw JSON). *Sync all* on Home pushes every pending survey. |
@@ -48,11 +48,26 @@ Home → **Connect–Disconnect test** (works standalone, or remotely from the M
 | 2 | **Start test** → Wi-Fi OFF for the editable time (default 10 s) | time to confirm OFF, time actually held OFF |
 | 3 | Wi-Fi ON → waits until Android auto-reconnects to the *same* SSID | radio-ON time, **client auto-connect time** (ON → association complete), full supplicant timeline |
 | 4 | Waits for addresses | **IPv4** and **global IPv6** time (from Wi-Fi ON and from association), gateway, DNS, DHCP server, lease, Android "validated" time |
-| 5 | Pings IPv4 (8.8.8.8) then IPv6 (2001:4860:4860::8888), bound to Wi-Fi | sent/received, loss %, min/avg/max RTT, **time to first reply**, total ping time |
+| 5 | After IPv4 + IPv6 are obtained it **waits 5 s**, pings IPv4 (8.8.8.8), **waits 5 s**, then pings IPv6 (2001:4860:4860::8888) – both bound to Wi-Fi (both delays editable) | sent/received, loss %, min/avg/max RTT, **time to first reply**, total ping time; Android "validated" time keeps being tracked during the waits |
 | ↻ | Repeats for N iterations (0 = until stopped) with a gap | PASS/FAIL per iteration + summary (success %, avg/min/max connect, avg IPv4/IPv6, ping) |
 
-Everything is editable: OFF time, iterations, gap, connect timeout, IP timeout, ping count, both targets, "IPv6 mandatory".
-Runs keep going in the background (foreground service + wake lock). Results: on-screen history, CSV/share, **Sync** → `CD_Runs` + `CD_Iterations` tabs.
+Everything is editable: OFF time, iterations, gap, connect timeout, IP timeout, ping count, wait-before-ping, IPv4→IPv6 ping gap, both targets, "IPv6 mandatory", plus ONT model / firmware / serial.
+Runs keep going in the background (foreground service + wake lock). Results: on-screen history, **CSV**, **PDF report**, **lower-layer .log**, *Share all* (CSV + PDF + log), **Sync** → `CD_Runs` + `CD_Iterations` tabs + PDF and log in Drive.
+
+**PDF report summary:** number of iterations performed · auto-connect, **IPv4 address, IPv4 ping, IPv6 address, IPv6 ping pass/fail event ratios** (an event that was never reached because an earlier step failed is counted as "not reached", not as a fail) · Android device (model, Android version, build) · ONT (model, firmware, serial) and Wi-Fi link · configuration · timing min/avg/max · failure causes with the exact lower-layer cause · per-iteration table.
+
+**Column "Validated (ms)"** = time from the Wi-Fi ON command until Android's NetworkMonitor marked the Wi-Fi network *VALIDATED*, i.e. its own internet check (HTTP 204 probe to `connectivitycheck.gstatic.com` + DNS) succeeded. Blank = Android never confirmed internet during that iteration (captive portal, no WAN, DNS broken, or probe blocked).
+
+### Lower-layer logs (exact cause, `.log` download)
+Android lets an app read the **system** log (wpa_supplicant, Wi-Fi framework, DhcpClient/IpClient, NetworkMonitor) only with `READ_LOGS`, which is granted once from a PC:
+
+```
+adb shell pm grant com.marquis.wifiheatmap android.permission.READ_LOGS
+```
+
+After that, every Test Case 3 run captures those lines into `<runId>.log` (download / share / Drive) and each failed iteration gets a **"Lower-layer cause"** decoded from them – e.g. `802.11 association rejected by AP – status 17: AP unable to handle additional associated stations`, `Disconnected by AP – reason 15: 4-way handshake timeout`, `wpa_supplicant temporarily disabled the SSID – WRONG_KEY`, `DHCP: … timeout`, `IP provisioning failed (IpClient)`, `Internet validation probe … returned 0`, plus the raw evidence lines (CSV columns *Lower-layer cause* / *Lower-layer log lines*). For more detail enable *Developer options → Wi-Fi verbose logging*.
+
+A **.pcap/.pcapng** of Wi-Fi traffic cannot be produced by a normal Android app (raw packet capture needs root or a VPN-service tap, and 802.11 management frames are never visible to apps). For packet captures use `adb bugreport` (contains wpa_supplicant + Wi-Fi dumps), a rooted phone with `tcpdump -i wlan0`, or a laptop in monitor mode / the ONT's own capture.
 
 ### Failure reasons (captured automatically)
 Each failed step gets a root-cause sentence built from the supplicant / NetworkInfo timeline, scan results, LinkProperties and ICMP errors, e.g.:
@@ -129,5 +144,6 @@ tools/         wifi_test_server.py – WTH1 throughput server for a wired PC
 * Door/gate detection works best on clean architectural drawings (dark walls on light background). Photos of hand sketches work but may need the ONT/points placed manually.
 * The signing key in `keystore/` is for internal distribution only, so each CI build installs over the previous one.
 * Upgrading from v1.0: the tester app now targets API 28; Android installs it over v1.0 normally (same key).
+* The Ookla client uses the OoklaServer HTTP interface on port 8080 (`/speedtest/latency.txt`, `/speedtest/random4000x4000.jpg`, `/speedtest/upload.php`, with `/download` + `/upload` fallbacks). Ping = TCP connect RTT (min of 10), jitter = mean |Δ| between samples – same method as the Ookla CLI. Results can differ a few % from the Ookla app, which picks server-specific stream counts.
 * Throughput over LAN measures the Wi-Fi hop only if the server is wired to the ONT; a Master phone on Wi-Fi adds its own Wi-Fi hop (fine for relative comparisons).
 * Mesh/extender setups: an iteration that reconnects to a different BSSID of the same SSID still passes, and the BSSID is recorded.
