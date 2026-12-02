@@ -231,7 +231,7 @@ class CdEngine(
         if (itn.passed) return itn
         delay(1500) // let logd deliver the last lines
         val from = (if (itn.wifiOnAt > 0) itn.wifiOnAt else itn.startedAt) - 300
-        val d = LowerLayerLog.decode(lc.between(from, System.currentTimeMillis()))
+        val d = LowerLayerLog.decode(lc.between(from, System.currentTimeMillis()), stage = itn.failStage.name)
         return itn.copy(
             logCause = d.cause.ifBlank { "No Wi-Fi/DHCP error lines logged by Android in this window (enable Developer options → Wi-Fi verbose logging for more detail)" },
             logLines = d.lines,

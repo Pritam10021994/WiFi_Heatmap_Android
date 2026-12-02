@@ -269,6 +269,12 @@ class ReportAndSpeedtestTest {
         assertTrue(d.lines.none { it.contains("locally_generated=1") })
         val dhcp = LowerLayerLog.decode(listOf("12-01 07:25:31.000  1  2 E DhcpClient: wlan0 DHCP timed out"))
         assertTrue(dhcp.cause.startsWith("DHCP"))
+        // stage-aware: a DHCP retry timeout does not explain a ping failure, a NAK always does
+        val retry = listOf("12-01 07:25:31.000  1  2 I DhcpClient: wlan0 DHCP renew timed out")
+        assertEquals("", LowerLayerLog.decode(retry, stage = "PING4").cause)
+        assertTrue(LowerLayerLog.decode(retry, stage = "IPV4").cause.startsWith("DHCP"))
+        assertTrue(LowerLayerLog.decode(listOf("12-01 07:25:31.000  1  2 I DhcpClient: received DHCPNAK"), stage = "PING6").cause.startsWith("DHCP"))
+        assertEquals("", LowerLayerLog.decode(listOf("12-01 07:25:31.000  1  2 I NetworkMonitor/155: PROBE_HTTP http://x ret=599"), stage = "CONNECT").cause)
         assertNull(LowerLayerLog.timestamp("garbage"))
         assertNotNull(LowerLayerLog.timestamp(lines[0]))
     }

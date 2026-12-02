@@ -91,7 +91,15 @@ object LowerLayerLog {
      * [lines] = logcat lines inside the failing window (after Wi-Fi ON). Locally generated disconnects
      * (our own Wi-Fi OFF) are ignored.
      */
-    fun decode(lines: List<String>, maxLines: Int = 14): Decoded {
+    private val DHCP_HARD = Regex("NAK|DECLINE|conflict", RegexOption.IGNORE_CASE)
+
+    /**
+     * [stage] = the iteration's fail stage name (CdStage.name). Stage-aware like the Windows script:
+     * DHCP timeout/retry lines only explain an IPV4 failure (NAK/DECLINE/conflict always count);
+     * NetworkMonitor validation lines are ignored for WIFI_OFF / CONNECT failures.
+     */
+    fun decode(lines: List<String>, maxLines: Int = 14, stage: String = ""): Decoded {
+        val early = stage == "WIFI_OFF" || stage == "WIFI_ON" || stage == "CONNECT"
         val causes = ArrayList<Pair<Int, String>>()   // priority, text
         val evidence = LinkedHashSet<String>()
         for (l in lines) {
@@ -123,13 +131,15 @@ object LowerLayerLog {
                 causes += 4 to "Android disabled the network: $k${DISABLED_TEXT[k]?.let { " ($it)" } ?: ""}"
                 evidence += l
             }
-            if (DHCP_BAD.containsMatchIn(l)) { causes += 5 to "DHCP: ${l.substringAfter(": ", l).take(160)}"; evidence += l }
+            if (DHCP_BAD.containsMatchIn(l) && (stage.isEmpty() || stage == "IPV4" || DHCP_HARD.containsMatchIn(l))) {
+                causes += 5 to "DHCP: ${l.substringAfter(": ", l).take(160)}"; evidence += l
+            }
             if (PROV_FAIL.containsMatchIn(l)) { causes += 6 to "IP provisioning failed (IpClient): ${l.substringAfter(": ", l).take(160)}"; evidence += l }
-            PROBE.find(l)?.let { m ->
+            if (!early) PROBE.find(l)?.let { m ->
                 val code = m.groupValues[2].toInt()
                 if (code != 204 && code != 200) { causes += 7 to "Internet validation probe ${m.groupValues[1]} returned $code"; evidence += l }
             }
-            if (VALIDATION_FAIL.containsMatchIn(l)) { causes += 8 to "Android internet validation failed: ${l.substringAfter(": ", l).take(160)}"; evidence += l }
+            if (!early && VALIDATION_FAIL.containsMatchIn(l)) { causes += 8 to "Android internet validation failed: ${l.substringAfter(": ", l).take(160)}"; evidence += l }
         }
         val best = causes.minByOrNull { it.first }?.second ?: ""
         return Decoded(best, evidence.toList().takeLast(maxLines))
