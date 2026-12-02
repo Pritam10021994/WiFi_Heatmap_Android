@@ -227,6 +227,17 @@ data class CdIteration(
     val logCause: String = "",
     /** The raw log lines that support [logCause]. */
     val logLines: List<String> = emptyList(),
+    /** Classified root cause (RootCauseAnalyzer) – null for passed iterations. */
+    val rootCause: RootCause? = null,
+    /** BSSID the phone associated with after Wi-Fi ON. */
+    val assocBssid: String = "",
+    /** BSSIDs seen during the iteration in order, e.g. "B4:..:ED@3.3s". */
+    val bssidTrail: List<String> = emptyList(),
+    /** ms from Wi-Fi ON when the Network that got the addresses was torn down (null = never). */
+    val netLostMs: Long? = null,
+    /** Default routes present on the Wi-Fi network when the pings started (null = unknown/older app). */
+    val v4DefaultRoute: Boolean? = null,
+    val v6DefaultRoute: Boolean? = null,
 )
 
 @Serializable

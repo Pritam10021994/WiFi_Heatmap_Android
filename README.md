@@ -68,6 +68,11 @@ Runs keep going in the background (foreground service + wake lock). Results: on-
 
 **Column "Validated (ms)"** = time from the Wi-Fi ON command until Android's NetworkMonitor marked the Wi-Fi network *VALIDATED*, i.e. its own internet check (HTTP 204 probe to `connectivitycheck.gstatic.com` + DNS) succeeded. Blank = Android never confirmed internet during that iteration (captive portal, no WAN, DNS broken, or probe blocked).
 
+### Root-cause engine and multi-phone report (app 1.4.0 / Master 1.3.0)
+* **RootCauseAnalyzer** (shared `protocol` module) classifies every failed iteration from all evidence it carries – fail stage, app reason, ping errno and timing, timeline, BSSID trail, network-lost time, IPv6 DNS/route state, Android version and the logcat cause – into a coded root cause with category, owner (ONT / client / ONT + client / upstream / test setup), confidence, evidence and recommended fix. Run-level findings mark each cause *Systematic* (≥ 80 %), *Frequent* (≥ 20 %) or *Intermittent*, plus observations (band steering, IPv6 DNS missing, partial ping loss). Works on old runs and imported CSVs too.
+* **Master: "Start Test 3 on ALL online phones"**, automatic log collection from every phone when its run ends (logcat when READ_LOGS is granted, otherwise an evidence log from the timelines), **Import CSV files** (also Excel re-saved ones), and per run batch a **Comparative PDF** (KPI table, 7 charts: pass rate, event pass-rate matrix, auto-connect min/avg/max, address & validation times, ping loss, ONT BSSID/band share, root cause × phone) and a **ZIP** with PDF + CSV + all logs.
+* CSV / Sheet: 8 new columns (Root cause code, Root cause, category, owner, confidence, evidence, recommended fix, Assoc BSSID) and run-level "Root causes".
+
 ### Lower-layer logs (exact cause, `.log` download)
 Android lets an app read the **system** log (wpa_supplicant, Wi-Fi framework, DhcpClient/IpClient, NetworkMonitor) only with `READ_LOGS`, which is granted once from a PC:
 

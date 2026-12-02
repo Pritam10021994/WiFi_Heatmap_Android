@@ -302,4 +302,87 @@ class ReportAndSpeedtestTest {
         val r5 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(lost, validated = true, hasRoute = true, family = "IPv4"))
         assertTrue(r5, r5.startsWith("No IPv4 ping replies from 8.8.8.8 although Android validated"))
     }
+
+    // ------------------------------------------------------------------ root-cause engine (patterns from the 1 Dec 8-phone run)
+
+    private fun tl(vararg e: String) = e.mapIndexed { i, t -> TimelineEvent(i * 100L, t) }
+
+    private fun phoneRun(name: String, android: String, its: List<CdIteration>) = CdRun(
+        "CD-$name", "id-$name", name, deviceModel = name, android = android, iterations = its, startedAt = 1_764_583_000_000, endedAt = 1_764_585_000_000,
+        baseline = WifiBrief(ssid = "GNX", bssid = "B4:86:18:F0:AD:ED", band = "5 GHz", channel = 40), ont = OntInfo("Airtel gnx46"),
+    )
+
+    private fun v6NoRoute(i: Int) = CdIteration(i, 1_764_583_000_000 + i * 45_000L, passed = false, failStage = CdStage.PING6,
+        reason = "IPv6 network unreachable – no IPv6 default route on Wi-Fi", connectMs = 3800, ipv4Ms = 4000, ipv6Ms = 4900, validatedMs = 4300,
+        link = WifiBrief(bssid = "B4:86:18:F0:AD:ED", ipv4 = "192.168.1.27", ipv6 = listOf("2401:4900:1f2e:71b4:30df:81ff:fefb:e830"), dns = listOf("192.168.1.1"), gateway = "192.168.1.1"),
+        ping4 = PingStats.from("8.8.8.8", "ICMP", listOf(40.0, 41.0, 40.0, 39.0, 42.0), 900, 4020),
+        ping6 = PingStats("2001:4860:4860::8888", 5, 0, 100.0, totalMs = 4, reason = "IPv6 network unreachable – no IPv6 default route on Wi-Fi"),
+        timeline = tl("Wi-Fi OFF command", "Associated to \"GNX\" B4:86:18:F0:AD:ED -62 dBm", "IPv4 192.168.1.27", "IPv6 2401:4900:1f2e:71b4:30df:81ff:fefb:e830"))
+
+    private fun netLost(i: Int, endBssid: String) = CdIteration(i, 1_764_583_000_000 + i * 45_000L, passed = false, failStage = CdStage.PING4,
+        reason = "IPv4 network unreachable – no IPv4 default route on Wi-Fi", connectMs = 3300, ipv4Ms = 3400, ipv6Ms = 5500, validatedMs = 3600,
+        link = WifiBrief(bssid = endBssid, ipv6 = listOf("2401:4900:1f2e:71b4:a0c6:aff:febc:1256")),
+        ping4 = PingStats("8.8.8.8", 0, 0, 100.0, totalMs = 3, reason = "IPv4 network unreachable – no IPv4 default route on Wi-Fi"),
+        ping6 = PingStats("2001:4860:4860::8888", 0, 0, 100.0, totalMs = 2,
+            reason = "IPv6 ping error: SocketException: Binding socket to network 155 failed: ENONET (Machine is not on the network)"),
+        timeline = tl("Associated to \"GNX\" B4:86:18:F0:AD:ED -60 dBm", "IPv4 192.168.1.9", "Android VALIDATED internet"))
+
+    private fun pass(i: Int, assoc: String = "B4:86:18:F0:AD:ED") = CdIteration(i, 1_764_583_000_000 + i * 45_000L, passed = true, connectMs = 3300, ipv4Ms = 3400,
+        ipv6Ms = 4500, validatedMs = 3600, link = WifiBrief(bssid = assoc, dns = listOf("192.168.1.1", "2401:4900::1")),
+        ping4 = PingStats.from("8.8.8.8", "ICMP", listOf(20.0, 21.0, 20.0, 22.0, 20.0), 900, 4020),
+        ping6 = PingStats.from("2001:4860:4860::8888", "ICMP", listOf(30.0, 31.0, 30.0, 32.0, 30.0), 900, 4020),
+        timeline = tl("Associated to \"GNX\" $assoc -60 dBm"))
+
+    @Test fun rootCauseIpv6RouteOnNewAndroid() {
+        val run = phoneRun("OPPO CPH2695", "15 (API 35)", (1..10).map { v6NoRoute(it) })
+        val rc = RootCauseAnalyzer.classify(run, run.iterations[0])!!
+        assertEquals("RC-L3-V6-RA-ROUTE", rc.code)
+        assertEquals("High", rc.confidence)
+        assertTrue(rc.detail, rc.detail.contains("Android 14+"))
+        assertTrue(rc.evidence.any { it.contains("no IPv6 DNS") })
+        val f = RootCauseAnalyzer.findings(run)
+        assertEquals("Systematic", f.first { it.code == "RC-L3-V6-RA-ROUTE" }.pattern)
+        assertTrue(f.any { it.code == "OBS-V6-NODNS" })
+    }
+
+    @Test fun rootCauseNetworkLostAndSteering() {
+        val run = phoneRun("LE2101", "11 (API 30)", listOf(netLost(1, ""), netLost(2, "B4:86:18:F0:AD:E9"), pass(3), pass(4, "B4:86:18:F0:AD:E9")))
+        val a = RootCauseAnalyzer.annotate(run)
+        assertEquals("RC-L2-LINKLOST", a.iterations[0].rootCause!!.code)
+        assertEquals("RC-L2-STEER", a.iterations[1].rootCause!!.code)
+        assertEquals("High", a.iterations[1].rootCause!!.confidence)
+        assertNull(a.iterations[2].rootCause)
+        assertTrue(RootCauseAnalyzer.findings(a).any { it.code == "OBS-STEER" })
+    }
+
+    @Test fun rootCauseUsesLowerLayerLog() {
+        val it = CdIteration(1, 1, passed = false, failStage = CdStage.CONNECT, reason = "Association rejected/timed out ×3",
+            logCause = "802.11 association rejected by AP – status 17: AP unable to handle additional associated stations (client limit)")
+        assertEquals("RC-L2-CLIENTLIMIT", RootCauseAnalyzer.classify(phoneRun("x", "13 (API 33)", listOf(it)), it)!!.code)
+    }
+
+    @Test fun csvRoundTripKeepsRootCauses() {
+        val run = phoneRun("Moto g57", "17 (API 37)", listOf(v6NoRoute(1), netLost(2, ""), pass(3)))
+        val back = CdImport.runs(CdExport.runCsv(run)).single()
+        assertEquals(3, back.iterations.size)
+        assertEquals("17 (API 37)", back.android)
+        assertEquals(listOf("RC-L3-V6-RA-ROUTE", "RC-L2-LINKLOST", null), RootCauseAnalyzer.annotate(back).iterations.map { it.rootCause?.code })
+        // Excel-style re-saved dates
+        assertTrue(CdImport.date("01-12-2026 15:33") > 0)
+        assertEquals(CdImport.date("2026-12-01 15:33:00"), CdImport.date("01-12-2026 15:33"))
+        // multi-run CSV (Master export)
+        val two = CdImport.runs(CdExport.runsCsv(listOf(run, phoneRun("CPH2695", "15 (API 35)", listOf(v6NoRoute(1))))))
+        assertEquals(2, two.size)
+    }
+
+    @Test fun comparativePdf() {
+        val runs = listOf(phoneRun("A", "15 (API 35)", (1..5).map { v6NoRoute(it) }), phoneRun("B", "11 (API 30)", listOf(netLost(1, "B4:86:18:F0:AD:E9"), pass(2))),
+            phoneRun("C", "13 (API 33)", (1..4).map { pass(it) }))
+        val b = CdReport.pdf(runs, "Comparative")
+        val txt = String(b, Charsets.ISO_8859_1)
+        assertTrue(txt.startsWith("%PDF-1.4"))
+        assertTrue(txt.contains("Event pass-rate matrix"))
+        assertTrue(txt.contains("Root-cause findings across devices"))
+        assertTrue(txt.contains("L3-V6-RA-ROUTE"))
+    }
 }

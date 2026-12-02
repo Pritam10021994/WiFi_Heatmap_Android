@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import com.marquis.wifitest.protocol.OntInfo
+import com.marquis.wifitest.protocol.RootCauseAnalyzer
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Vibration
@@ -260,6 +261,15 @@ private fun DevicesTab(hub: MasterHub, toast: (String) -> Unit) {
                         colors = ButtonDefaults.buttonColors(containerColor = C.Red),
                     ) { Icon(Icons.Rounded.Stop, null); Text("Stop") }
                 }
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = {
+                        val (r, n) = hub.startAll(hub.settings.config)
+                        toast(if (n == 0) "No idle online phones" else "Test 3 started on ALL $n phones · run $r – results, logs and the comparative report collect in Results")
+                    },
+                    enabled = list.any { it.online && !hub.isBusy(it) }, modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = C.Cyan),
+                ) { Icon(Icons.Rounded.PlayArrow, null); Text("Start Test 3 on ALL ${list.count { it.online && !hub.isBusy(it) }} online phones") }
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
@@ -492,6 +502,23 @@ private fun ResultsTab(hub: MasterHub, toast: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var syncing by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    val logs by hub.logs.collectAsStateWithLifecycle()
+    fun share(f: java.io.File, type: String, title: String) {
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", f)
+        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            this.type = type; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }, title))
+    }
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val (n, err) = withContext(Dispatchers.IO) {
+                hub.importCsv(uris.mapNotNull { u -> runCatching { ctx.contentResolver.openInputStream(u)?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrNull() })
+            }
+            toast(if (n > 0) "Imported $n run(s) – root causes re-analysed" else "Import failed: $err")
+        }
+    }
+    val batches = runs.groupBy { it.runId }.entries.sortedByDescending { e -> e.value.maxOf { it.startedAt } }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -527,8 +554,32 @@ private fun ResultsTab(hub: MasterHub, toast: (String) -> Unit) {
                 OutlinedButton(onClick = { confirmClear = true }) { Text("Clear") }
             }
         }
-        if (runs.isEmpty()) item { Text("Results appear here live as each slave finishes an iteration.", color = C.Muted) }
-        items(runs, key = { it.deviceId + it.runId }) { r -> RunCard(r) }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { importer.launch(arrayOf("text/*", "text/csv", "text/comma-separated-values", "application/vnd.ms-excel", "application/octet-stream")) },
+                    modifier = Modifier.weight(1f)) { Text("Import CSV files") }
+                OutlinedButton(onClick = { toast("Log requested from ${hub.requestLogs(runs)} online phone(s)") }, modifier = Modifier.weight(1f)) { Text("Collect logs") }
+            }
+        }
+        if (runs.isEmpty()) item { Text("Results appear here live as each slave finishes an iteration. Or import CSV files from the phones.", color = C.Muted) }
+        batches.forEach { (runId, group) ->
+            item(key = "batch_$runId") {
+                BatchCard(runId, group, logs, hub,
+                    onPdf = {
+                        scope.launch {
+                            val f = runCatching { withContext(Dispatchers.IO) { hub.pdf(group) } }.getOrElse { toast("PDF failed: ${it.message}"); return@launch }
+                            share(f, "application/pdf", "Share comparative report")
+                        }
+                    },
+                    onZip = {
+                        scope.launch {
+                            val f = runCatching { withContext(Dispatchers.IO) { hub.bundle(group) } }.getOrElse { toast("ZIP failed: ${it.message}"); return@launch }
+                            share(f, "application/zip", "Share report + CSV + logs")
+                        }
+                    })
+            }
+            items(group.sortedBy { it.deviceName.lowercase() }, key = { it.deviceId + it.runId }) { r -> RunCard(r, logs[r.deviceId + "_" + r.runId] ?: if (hub.logFile(r).exists()) "log on Master" else "") }
+        }
         if (log.isNotEmpty()) {
             item { Text("Activity log", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp)) }
             item {
@@ -548,7 +599,36 @@ private fun ResultsTab(hub: MasterHub, toast: (String) -> Unit) {
 }
 
 @Composable
-private fun RunCard(r: CdRun) {
+private fun BatchCard(runId: String, group: List<CdRun>, logs: Map<String, String>, hub: MasterHub, onPdf: () -> Unit, onZip: () -> Unit) {
+    val its = group.sumOf { it.iterations.size }
+    val pass = group.sumOf { r -> r.iterations.count { it.passed } }
+    val withLogs = group.count { logs[it.deviceId + "_" + it.runId]?.contains("KB") == true || hub.logFile(it).exists() }
+    val top = group.flatMap { RootCauseAnalyzer.findings(it).filter { f -> f.code.startsWith("RC-") } }.groupBy { it.code }
+        .entries.sortedByDescending { e -> e.value.sumOf { it.count } }.take(3)
+    Card(shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = C.SurfaceHi)) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Run $runId", fontWeight = FontWeight.Black)
+            Text("${group.size} phone(s) · $its iterations · $pass pass (${if (its > 0) pass * 100 / its else 0}%) · logs $withLogs/${group.size}",
+                color = C.Muted, fontSize = 12.sp)
+            top.forEach { (code, fs) ->
+                Text("${code.removePrefix("RC-")}: ${fs.first().title} – ${fs.size} phone(s), ${fs.sumOf { it.count }} it.", color = C.Red, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPdf, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.PictureAsPdf, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp))
+                    Text(if (group.size > 1) "Comparative PDF" else "PDF report")
+                }
+                FilledTonalButton(onClick = onZip, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("ZIP + logs")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunCard(r: CdRun, logStatus: String = "") {
     var open by remember { mutableStateOf(false) }
     val s = r.summary()
     Card(
@@ -574,7 +654,10 @@ private fun RunCard(r: CdRun) {
                 Tag("v6 ${ms(s.avgIpv6Ms)}", C.Cyan)
                 Tag("loss ${s.ping4LossPct ?: "—"}%/${s.ping6LossPct ?: "—"}%", C.Cyan)
             }
-            if (s.topReason.isNotBlank()) Text("Top failure: ${s.topReason}", color = C.Red, fontSize = 11.sp)
+            RootCauseAnalyzer.findings(r).filter { it.code.startsWith("RC-") }.take(2).forEach { f ->
+                Text("Root cause ${f.code.removePrefix("RC-")}: ${f.title} · ${f.count}/${f.of} ${f.pattern} · ${f.owner}", color = C.Red, fontSize = 11.sp)
+            }
+            if (logStatus.isNotBlank()) Text("Log: $logStatus", color = C.Muted, fontSize = 11.sp)
             if (r.stoppedReason.isNotBlank()) Text(r.stoppedReason, color = C.Muted, fontSize = 11.sp)
             AnimatedVisibility(open) {
                 Column(Modifier.padding(top = 6.dp)) {
@@ -596,6 +679,10 @@ private fun IterRow(itn: CdIteration) {
                 fontSize = 11.sp, color = C.Muted)
         }
         if (itn.reason.isNotBlank()) Text(itn.reason, color = C.Red, fontSize = 11.sp, modifier = Modifier.padding(start = 36.dp))
+        itn.rootCause?.let { rc ->
+            Text("Root cause ${rc.code.removePrefix("RC-")}: ${rc.title} (${rc.owner}, ${rc.confidence})", color = C.Red, fontSize = 11.sp,
+                fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 36.dp))
+        }
         if (itn.logCause.isNotBlank()) Text("Lower-layer: ${itn.logCause}", color = C.Accent, fontSize = 11.sp, modifier = Modifier.padding(start = 36.dp))
     }
 }

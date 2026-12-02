@@ -27,6 +27,8 @@ object CdExport {
         "Ping4 target", "Ping4 sent", "Ping4 recv", "Ping4 loss %", "Ping4 min", "Ping4 avg", "Ping4 max", "Ping4 first reply (ms)", "Ping4 total (ms)", "Ping4 reason",
         "Ping6 target", "Ping6 sent", "Ping6 recv", "Ping6 loss %", "Ping6 min", "Ping6 avg", "Ping6 max", "Ping6 first reply (ms)", "Ping6 total (ms)", "Ping6 reason",
         "Timeline", "Lower-layer cause", "Lower-layer log lines",
+        "Root cause code", "Root cause", "Root-cause category", "Root-cause owner", "Root-cause confidence", "Root-cause evidence", "Recommended fix",
+        "Assoc BSSID",
     )
 
     fun timeline(it: CdIteration): String = it.timeline.joinToString(" | ") { e -> "+${"%.2f".format(Locale.US, e.tMs / 1000.0)}s ${e.event}" }
@@ -41,7 +43,13 @@ object CdExport {
             it.ipv6Ms, it.ipv6AfterAssocMs, it.validatedMs, l.ssid, l.bssid, l.band, l.channel.takeIf { c -> c > 0 }, l.rssi.takeIf { r -> r != 0 },
             l.linkMbps.takeIf { s -> s > 0 }, l.clientMac, l.ipv4, CdDiagnosis.globalIpv6(l.ipv6).joinToString(" "), l.gateway,
             l.dns.joinToString(" "), it.dhcpServer, it.leaseSec.takeIf { s -> s > 0 },
-        ) + p(it.ping4) + p(it.ping6) + listOf(timeline(it), it.logCause, it.logLines.joinToString(" || "))
+        ) + p(it.ping4) + p(it.ping6) + listOf(timeline(it), it.logCause, it.logLines.joinToString(" || ")) + rc(run, it)
+    }
+
+    private fun rc(run: CdRun, it: CdIteration): List<Any?> {
+        val r = it.rootCause ?: RootCauseAnalyzer.classify(run, it)
+        val ev = RootCauseAnalyzer.evidence(run, it)
+        return listOf(r?.code, r?.title, r?.category, r?.owner, r?.confidence, r?.evidence?.joinToString(" || "), r?.fix, ev.assocBssid)
     }
 
     /** One CSV for one run: summary block + one row per iteration. */
@@ -72,6 +80,9 @@ object CdExport {
         kv("Ping4 avg RTT (ms) / loss %", "${s.avgPing4Ms ?: "-"} / ${s.ping4LossPct ?: "-"}")
         kv("Ping6 avg RTT (ms) / loss %", "${s.avgPing6Ms ?: "-"} / ${s.ping6LossPct ?: "-"}")
         kv("Most common failure", s.topReason)
+        RootCauseAnalyzer.findings(run).forEach { f ->
+            kv("Root cause ${f.code}", "${f.title} – ${f.count}/${f.of} (${f.pattern}, ${f.owner}, ${f.confidence} confidence) – ${f.fix}")
+        }
         sb.append('\n')
         sb.append(ITERATION_HEADERS.joinToString(",") { cell(it) }).append('\n')
         run.iterations.forEach { sb.append(iterationRow(run, it).joinToString(",") { v -> cell(v) }).append('\n') }
@@ -110,6 +121,8 @@ object CdExport {
                 put("ontModel", run.ont.model); put("ontFirmware", run.ont.firmware); put("ontSerial", run.ont.serial)
                 put("connectRatio", e.connect.text()); put("ipv4Ratio", e.ipv4.text()); put("ping4Ratio", e.ping4.text())
                 put("ipv6Ratio", e.ipv6.text()); put("ping6Ratio", e.ping6.text()); put("logCapture", run.logCapture)
+                put("rootCauses", RootCauseAnalyzer.findings(run).filter { !it.code.startsWith("OBS") }
+                    .joinToString("; ") { "${it.code} ${it.title} ×${it.count} (${it.pattern})" })
             })
             pdf?.let { put("pdfBase64", java.util.Base64.getEncoder().encodeToString(it)) }
             logText?.takeIf { it.isNotBlank() }?.let { put("logText", it.takeLast(3_000_000)) }

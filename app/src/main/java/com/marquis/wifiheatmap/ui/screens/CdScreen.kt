@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.foundation.text.selection.SelectionContainer
 import com.marquis.wifiheatmap.cd.LogCapture
 import com.marquis.wifitest.protocol.CdReport
+import com.marquis.wifitest.protocol.RootCauseAnalyzer
 import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.events
 import androidx.compose.material.icons.rounded.Stop
@@ -492,6 +493,9 @@ private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onPdf: () -> Unit, onL
                 Brand.Cyan, Modifier.weight(1f))
         }
         Spacer(Modifier.height(8.dp))
+        RootCauseAnalyzer.findings(run).filter { it.code.startsWith("RC-") }.take(3).forEach { f ->
+            KeyValue("Root cause ${f.code.removePrefix("RC-")}", "${f.title} · ${f.count}/${f.of} ${f.pattern}")
+        }
         KeyValue("Iterations performed", "${e.iterations}")
         KeyValue("IPv4 address pass/fail", e.ipv4.text())
         KeyValue("IPv4 ping pass/fail", e.ping4.text())
@@ -578,6 +582,10 @@ private fun IterationCard(itn: CdIteration) {
             if (itn.reason.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text("Reason: ${itn.reason}", color = Brand.Red, fontSize = 12.sp)
+            }
+            itn.rootCause?.let { rc ->
+                Text("Root cause ${rc.code.removePrefix("RC-")}: ${rc.title}", color = Brand.Red, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                Text("${rc.owner} · ${rc.confidence} confidence – ${rc.fix}", color = Brand.Muted, fontSize = 11.sp)
             }
             if (itn.logCause.isNotBlank()) {
                 Text("Lower-layer: ${itn.logCause}", color = Brand.Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)

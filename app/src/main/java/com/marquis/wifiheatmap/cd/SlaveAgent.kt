@@ -10,6 +10,8 @@ import com.marquis.wifitest.protocol.Ack
 import com.marquis.wifitest.protocol.CmdIdentify
 import com.marquis.wifitest.protocol.CmdRename
 import com.marquis.wifitest.protocol.CmdStart
+import com.marquis.wifitest.protocol.CmdGetLog
+import com.marquis.wifitest.protocol.LogChunk
 import com.marquis.wifitest.protocol.CmdStop
 import com.marquis.wifitest.protocol.CmdWifiOff
 import com.marquis.wifitest.protocol.Hello
@@ -214,6 +216,15 @@ class SlaveAgent(
                 _ui.update { it.copy(lastCommand = "Identify") }
                 identify.tryEmit(m.seconds)
                 c.send(Ack("cmd_identify", true))
+            }
+            is CmdGetLog -> {
+                _ui.update { it.copy(lastCommand = "Send log ${m.runId}") }
+                scope.launch {
+                    val (text, kind) = engine.logText(m.runId)
+                    if (text.isEmpty()) { c.send(LogChunk(settings.deviceId, m.runId, 0, 0, note = kind)); return@launch }
+                    val parts = text.chunked(48_000)
+                    parts.forEachIndexed { i, t -> if (!c.send(LogChunk(settings.deviceId, m.runId, i, parts.size, t, kind))) return@launch }
+                }
             }
             is CmdRename -> {
                 settings.deviceName = m.name

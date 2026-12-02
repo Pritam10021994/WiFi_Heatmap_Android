@@ -12,6 +12,7 @@ import com.marquis.wifitest.protocol.CdStage
 import com.marquis.wifitest.protocol.LowerLayerLog
 import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.PingStats
+import com.marquis.wifitest.protocol.RootCauseAnalyzer
 import com.marquis.wifitest.protocol.Proto
 import com.marquis.wifitest.protocol.SlaveState
 import com.marquis.wifitest.protocol.TimelineEvent
@@ -191,7 +192,8 @@ class CdEngine(
                 val raw = iterate(i, cfg, run0.baseline.ssid)
                 wifiTouched = false
                 logs?.mark("ITERATION $i END ${if (raw.passed) "PASS" else "FAIL ${raw.failStage.label}"}")
-                val itn = attachLogs(raw)
+                val logged = attachLogs(raw)
+                val itn = logged.copy(rootCause = RootCauseAnalyzer.classify(run, logged))
                 run = run.copy(iterations = run.iterations + itn)
                 store.save(run)
                 _ui.update { it.copy(run = run) }
@@ -246,6 +248,7 @@ class CdEngine(
     }
 
     private suspend fun iterate(index: Int, cfg: CdConfig, target: String): CdIteration {
+        tick = null
         val startedAt = System.currentTimeMillis()
         val tl = Timeline(startedAt) { ev -> _ui.update { it.copy(live = (it.live + ev).takeLast(40)) } }
         val warnings = ArrayList<String>()
@@ -281,6 +284,19 @@ class CdEngine(
         link.detailedEvents.clear()
         val onCmd = System.currentTimeMillis()
         tl.add("Wi-Fi ON command")
+        val trail = ArrayList<String>()
+        var lastB = ""
+        var assocBssid = ""
+        fun trackBssid() {
+            val b = link.info()?.bssid?.uppercase(java.util.Locale.US)
+                ?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" } ?: return
+            if (b != lastB) {
+                if (lastB.isNotEmpty()) tl.add("BSSID changed $lastB -> $b")
+                lastB = b
+                trail += b + "@" + String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - onCmd) / 1000.0)
+            }
+        }
+        tick = { trackBssid() }
         val onAccepted = link.setEnabled(true)
         if (!onAccepted) tl.add("setWifiEnabled(true) refused by Android")
         var radioOnMs: Long? = null
@@ -312,6 +328,7 @@ class CdEngine(
                 if (cur == target) {
                     assocAt = now
                     val b = link.info()
+                    assocBssid = b?.bssid?.uppercase(java.util.Locale.US).orEmpty()
                     tl.add("Associated to \"$cur\" ${b?.bssid?.uppercase() ?: ""} ${b?.rssi ?: ""} dBm")
                     true
                 } else {
@@ -339,7 +356,8 @@ class CdEngine(
             val nowBrief = link.brief()
             val radioMs = radioOnMs
             return fail(CdStage.CONNECT, reason) {
-                copy(offConfirmMs = offConfirm - offCmd, offHeldMs = offHeld, radioOnMs = radioMs, link = nowBrief, wifiOnAt = onCmd)
+                copy(offConfirmMs = offConfirm - offCmd, offHeldMs = offHeld, radioOnMs = radioMs, link = nowBrief, wifiOnAt = onCmd,
+                    bssidTrail = trail.toList())
             }
         }
         val assoc = assocAt!!
@@ -401,12 +419,16 @@ class CdEngine(
         }
         val ipNet = link.network
         var netLost = false
+        var netLostMs: Long? = null
         var netChanged = false
+        var v4Route: Boolean? = null
+        var v6Route: Boolean? = null
         /** Notes when the Wi-Fi Network that got the addresses disappears or is replaced (link dropped after IP setup). */
         fun watchNet() {
             val cur = link.network
             if (ipNet != null && cur != ipNet && !netLost) {
                 netLost = true
+                netLostMs = System.currentTimeMillis() - onCmd
                 tl.add(if (cur == null) "Wi-Fi network $ipNet LOST after IP setup" else "Wi-Fi network $ipNet LOST – Android re-created it as $cur")
             }
             if (netLost && cur != null && cur != ipNet && !netChanged) { netChanged = true }
@@ -421,6 +443,7 @@ class CdEngine(
             while (System.currentTimeMillis() < end) {
                 if (validatedAt == null && link.validated()) { validatedAt = System.currentTimeMillis(); tl.add("Android VALIDATED internet") }
                 watchNet()
+                trackBssid()
                 delay(200)
             }
         }
@@ -431,7 +454,8 @@ class CdEngine(
         if (v4At != null && cfg.pingV4) {
             setPhase("Ping IPv4 ${cfg.ipv4Target} (${cfg.pingType})")
             tl.add("Ping ${cfg.ipv4Target} ×${cfg.pingCount} – ${cfg.pingDescribe()}")
-            watchNet()
+            watchNet(); trackBssid()
+            v4Route = link.hasDefaultRoute(false)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
                 Pinger.ping(cfg.ipv4Target, false, ipNet, cfg)
@@ -450,7 +474,8 @@ class CdEngine(
             }
             setPhase("Ping IPv6 ${cfg.ipv6Target} (${cfg.pingType})")
             tl.add("Ping ${cfg.ipv6Target} ×${cfg.pingCount} – ${cfg.pingType}")
-            watchNet()
+            watchNet(); trackBssid()
+            v6Route = link.hasDefaultRoute(true)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
                 Pinger.ping(cfg.ipv6Target, true, ipNet, cfg)
@@ -494,13 +519,22 @@ class CdEngine(
             timeline = tl.events.toList(),
             endedAt = System.currentTimeMillis(),
             wifiOnAt = onCmd,
-        )
+            assocBssid = assocBssid,
+            bssidTrail = trail.toList(),
+            netLostMs = netLostMs,
+            v4DefaultRoute = v4Route,
+            v6DefaultRoute = v6Route,
+        ).also { tick = null }
     }
+
+    /** Evidence sampler run on every poll of the current iteration (BSSID trail). */
+    @Volatile private var tick: (() -> Unit)? = null
 
     /** Polls [cond] every 100 ms until true or [timeoutMs] elapses. */
     private suspend fun waitUntil(timeoutMs: Long, cond: () -> Boolean): Boolean {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
+            tick?.invoke()
             if (cond()) return true
             delay(100)
         }
@@ -508,6 +542,23 @@ class CdEngine(
     }
 
     fun currentBrief(): WifiBrief = link.brief()
+
+    /**
+     * Log text for the Master: the logcat capture of the run when READ_LOGS was granted, otherwise an evidence log
+     * built from the iteration timelines (so the Master always gets something to analyse).
+     */
+    fun logText(runId: String): Pair<String, String> {
+        val f = store.logFile(runId)
+        if (f.exists() && f.length() > 0) return runCatching { f.readText() }.getOrDefault("") to "logcat (READ_LOGS)"
+        val run = store.all().firstOrNull { it.runId == runId } ?: return "" to "run not found on the phone"
+        val sb = StringBuilder("# ${run.deviceName} ${run.runId} – app evidence log (READ_LOGS not granted: no logcat)\n")
+        run.iterations.forEach { itn ->
+            sb.append("===== ITERATION ${itn.index} ${if (itn.passed) "PASS" else "FAIL ${itn.failStage.label}: ${itn.reason}"}\n")
+            itn.timeline.forEach { e -> sb.append(String.format(java.util.Locale.US, "+%.2fs %s\n", e.tMs / 1000.0, e.event)) }
+            itn.rootCause?.let { sb.append("ROOT CAUSE ${it.code}: ${it.title} | ${it.detail}\n") }
+        }
+        return sb.toString() to "app evidence log (timelines)"
+    }
 
     companion object {
         fun newRunId(): String = "CD-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) +

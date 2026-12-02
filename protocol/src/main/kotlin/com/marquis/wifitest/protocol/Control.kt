@@ -116,6 +116,16 @@ data class CmdIdentify(val seconds: Int = 3) : Msg()
 @SerialName("cmd_rename")
 data class CmdRename(val name: String) : Msg()
 
+/** master → slave: send the lower-layer log (logcat capture) of a run back in chunks. */
+@Serializable
+@SerialName("cmd_get_log")
+data class CmdGetLog(val runId: String) : Msg()
+
+/** slave → master: one piece of a run's log file (text, ≤ 48 KB per chunk). [total] = number of chunks; 0 = no log. */
+@Serializable
+@SerialName("log_chunk")
+data class LogChunk(val deviceId: String, val runId: String, val seq: Int, val total: Int, val text: String = "", val note: String = "") : Msg()
+
 /** UDP broadcast from the master so slaves find it without typing an IP. */
 @Serializable
 data class Beacon(

@@ -12,6 +12,10 @@ import com.marquis.wifitest.protocol.BeaconSender
 import com.marquis.wifitest.protocol.CdConfig
 import com.marquis.wifitest.protocol.CdExport
 import com.marquis.wifitest.protocol.CdReport
+import com.marquis.wifitest.protocol.CdImport
+import com.marquis.wifitest.protocol.CmdGetLog
+import com.marquis.wifitest.protocol.LogChunk
+import com.marquis.wifitest.protocol.RootCauseAnalyzer
 import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.CdIteration
 import com.marquis.wifitest.protocol.CdRun
@@ -233,7 +237,8 @@ class MasterHub private constructor(private val app: Context) {
                     log("← ${name(id)} ${msg.cmd} ${if (msg.ok) "OK" else "FAILED: ${msg.message}"}")
                 }
                 is ResultMsg -> addIteration(msg.deviceId, msg.runId, msg.iteration)
-                is RunMsg -> putRun(msg.run)
+                is RunMsg -> { putRun(msg.run); peer.send(CmdGetLog(msg.run.runId)) }   // collect the phone's log automatically
+                is LogChunk -> onLogChunk(msg)
                 else -> _devices.update { m -> m[id]?.let { m + (id to it.copy(lastSeen = System.currentTimeMillis())) } ?: m }
             }
         }
@@ -258,7 +263,8 @@ class MasterHub private constructor(private val app: Context) {
             config = settings.config, baseline = d?.status?.wifi ?: itn.link, startedAt = itn.startedAt,
         )
         if (base.iterations.any { it.index == itn.index }) return
-        val r = base.copy(iterations = (base.iterations + itn).sortedBy { it.index })
+        val classified = itn.copy(rootCause = itn.rootCause ?: RootCauseAnalyzer.classify(base, itn))
+        val r = base.copy(iterations = (base.iterations + classified).sortedBy { it.index })
         runIndex[k] = r
         save(r)
         log("← ${name(deviceId)} iteration ${itn.index}: ${if (itn.passed) "PASS" else "FAIL ${itn.failStage.label} – ${itn.reason}"}")
@@ -267,10 +273,84 @@ class MasterHub private constructor(private val app: Context) {
     private fun putRun(run: CdRun) {
         val k = key(run.runId, run.deviceId)
         val prev = runIndex[k]
-        val merged = run.copy(synced = prev?.synced ?: false)
+        val merged = RootCauseAnalyzer.annotate(run.copy(synced = prev?.synced ?: false))
         runIndex[k] = merged
         save(merged)
         log("← ${run.deviceName} run finished: ${run.stoppedReason}")
+    }
+
+    // ------------------------------------------------------------------ logs from the phones
+
+    private val logParts = java.util.concurrent.ConcurrentHashMap<String, Array<String?>>()
+    private val _logs = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** run key → log status ("logcat (READ_LOGS) · 412 KB", "app evidence log …", "requested"). */
+    val logs: StateFlow<Map<String, String>> = _logs.asStateFlow()
+
+    fun logFile(r: CdRun) = File(runsDir, "${key(r.runId, r.deviceId)}.log")
+
+    private fun onLogChunk(m: LogChunk) {
+        val k = key(m.runId, m.deviceId)
+        if (m.total <= 0) { _logs.update { it + (k to "no log: ${m.note}") }; log("← ${name(m.deviceId)} no log (${m.note})"); return }
+        val parts = logParts.getOrPut(k) { arrayOfNulls(m.total) }.let { if (it.size != m.total) arrayOfNulls<String>(m.total).also { a -> logParts[k] = a } else it }
+        if (m.seq in parts.indices) parts[m.seq] = m.text
+        val got = parts.count { it != null }
+        if (got == m.total) {
+            val text = parts.joinToString("") { it.orEmpty() }
+            logParts.remove(k)
+            runCatching { File(runsDir, "$k.log").writeText(text) }
+            _logs.update { it + (k to "${m.note} · ${text.length / 1024} KB") }
+            log("← ${name(m.deviceId)} log received (${m.note}, ${text.length / 1024} KB)")
+        } else _logs.update { it + (k to "receiving $got/${m.total}") }
+    }
+
+    /** Asks every phone in [runs] (that is online) to send its log again. */
+    fun requestLogs(runs: List<CdRun>): Int = runs.count { r ->
+        val ok = peers[r.deviceId]?.send(CmdGetLog(r.runId)) == true
+        if (ok) _logs.update { it + (key(r.runId, r.deviceId) to "requested") }
+        ok
+    }
+
+    /** Runs rebuilt from CSV files (tester or Master exports, also after Excel). Returns how many were added. */
+    fun importCsv(texts: List<String>): Pair<Int, String> {
+        var n = 0; var err = ""
+        texts.forEach { t ->
+            runCatching { CdImport.runs(t) }.onSuccess { list ->
+                list.forEach { r ->
+                    val run = RootCauseAnalyzer.annotate(r.copy(source = r.source.ifBlank { "Imported CSV" }, ont = if (r.ont.model.isBlank()) settings.ont else r.ont))
+                    runIndex[key(run.runId, run.deviceId)] = run; save(run); n++
+                }
+            }.onFailure { err = it.message ?: "not a Test Case 3 CSV" }
+        }
+        if (n > 0) log("Imported $n run(s) from CSV")
+        return n to err
+    }
+
+    /** ZIP with the comparative PDF, the CSV and every phone log of [runs]. */
+    fun bundle(runs: List<CdRun>): File {
+        val dir = File(app.cacheDir, "exports").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        val f = File(dir, "WiFi_ConnDisc_${runs.size}phones_$stamp.zip")
+        java.util.zip.ZipOutputStream(f.outputStream()).use { z ->
+            fun put(name: String, bytes: ByteArray) { z.putNextEntry(java.util.zip.ZipEntry(name)); z.write(bytes); z.closeEntry() }
+            put("WiFi_ConnDisc_Comparative_$stamp.pdf", report(runs))
+            put("WiFi_ConnDisc_$stamp.csv", CdExport.runsCsv(runs.map { RootCauseAnalyzer.annotate(it) }).toByteArray())
+            runs.forEach { r ->
+                val lf = logFile(r)
+                if (lf.exists()) put("logs/${r.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${r.runId}.log", lf.readBytes())
+            }
+        }
+        return f
+    }
+
+    fun report(runs: List<CdRun>): ByteArray = CdReport.pdf(runs.sortedBy { it.deviceName.lowercase() },
+        if (runs.size > 1) "Wi-Fi Connect-Disconnect - ${runs.size}-Phone Comparative Report" else "Wi-Fi Connect-Disconnect Test Report",
+        "ONT WiFi Master: ${settings.name}")
+
+    /** Starts Test Case 3 on every online phone that is not already running. */
+    fun startAll(config: CdConfig): Pair<String, Int> {
+        val ids = _devices.value.values.filter { it.online && !isBusy(it) }.map { it.deviceId }
+        if (ids.isEmpty()) return "" to 0
+        return startTest(ids, config) to ids.size
     }
 
     private fun save(r: CdRun) {
@@ -337,7 +417,7 @@ class MasterHub private constructor(private val app: Context) {
     fun pdf(runs: List<CdRun>): File {
         val dir = File(app.cacheDir, "exports").apply { mkdirs() }
         val f = File(dir, "WiFi_ConnDisc_Master_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}.pdf")
-        f.writeBytes(CdReport.pdf(runs, "Wi-Fi Connect-Disconnect – Multi-device Report", "ONT WiFi Master: ${settings.name}"))
+        f.writeBytes(report(runs))
         return f
     }
 
@@ -354,8 +434,9 @@ class MasterHub private constructor(private val app: Context) {
         var err = ""
         for (r in runs) {
             try {
-                val pdf = runCatching { CdReport.pdf(listOf(r), "Wi-Fi Connect-Disconnect Test Report", "ONT WiFi Master: ${settings.name}") }.getOrNull()
-                val body = CdExport.sheetPayload(r, settings.apiKey, pdf).toString()
+                val pdf = runCatching { report(listOf(r)) }.getOrNull()
+                val logText = logFile(r).takeIf { it.exists() }?.let { lf -> runCatching { lf.readText() }.getOrNull() }
+                val body = CdExport.sheetPayload(RootCauseAnalyzer.annotate(r), settings.apiKey, pdf, logText).toString()
                 val req = Request.Builder().url(url).post(body.toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
                 http.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()

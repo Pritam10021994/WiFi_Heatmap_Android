@@ -64,7 +64,8 @@ var CD_RUN_HEADERS = [
   'Avg ping4 (ms)', 'Avg ping6 (ms)', 'Ping4 loss %', 'Ping6 loss %', 'Most common failure', 'Config', 'Status', 'Raw JSON', 'Synced At',
   // v4 (appended so older rows stay aligned)
   'ONT model', 'ONT firmware', 'ONT serial', 'Auto-connect pass/fail', 'IPv4 address pass/fail', 'IPv4 ping pass/fail',
-  'IPv6 address pass/fail', 'IPv6 ping pass/fail', 'Lower-layer logs', 'Report PDF', 'Log file'
+  'IPv6 address pass/fail', 'IPv6 ping pass/fail', 'Lower-layer logs', 'Report PDF', 'Log file',
+  'Root causes'
 ];
 // must match CdExport.ITERATION_HEADERS in the Android protocol module (the app also sends them)
 var CD_ITER_HEADERS = [
@@ -74,7 +75,10 @@ var CD_ITER_HEADERS = [
   'Client MAC', 'IPv4', 'IPv6 (global)', 'Gateway', 'DNS', 'DHCP server', 'Lease (s)',
   'Ping4 target', 'Ping4 sent', 'Ping4 recv', 'Ping4 loss %', 'Ping4 min', 'Ping4 avg', 'Ping4 max', 'Ping4 first reply (ms)', 'Ping4 total (ms)', 'Ping4 reason',
   'Ping6 target', 'Ping6 sent', 'Ping6 recv', 'Ping6 loss %', 'Ping6 min', 'Ping6 avg', 'Ping6 max', 'Ping6 first reply (ms)', 'Ping6 total (ms)', 'Ping6 reason',
-  'Timeline', 'Lower-layer cause', 'Lower-layer log lines'
+  'Timeline', 'Lower-layer cause', 'Lower-layer log lines',
+  // v5 – root-cause engine
+  'Root cause code', 'Root cause', 'Root-cause category', 'Root-cause owner', 'Root-cause confidence', 'Root-cause evidence', 'Recommended fix',
+  'Assoc BSSID'
 ];
 
 // ===== entry points ===========================================================
@@ -257,7 +261,8 @@ function syncCd_(b) {
       r.ontModel || '', r.ontFirmware || '', r.ontSerial || '', r.connectRatio || '', r.ipv4Ratio || '', r.ping4Ratio || '',
       r.ipv6Ratio || '', r.ping6Ratio || '', r.logCapture || '',
       pdf ? '=HYPERLINK("' + pdf.getUrl() + '","report.pdf")' : '',
-      logf ? '=HYPERLINK("' + logf.getUrl() + '","lowerlayer.log")' : ''
+      logf ? '=HYPERLINK("' + logf.getUrl() + '","lowerlayer.log")' : '',
+      r.rootCauses || ''
     ];
     if (sh.getLastColumn() < row.length) {
       ensureCols_(sh, row.length);
@@ -362,7 +367,7 @@ function hash_(id, pw) {
 
 function ensureSetup_(force) {
   var props = PropertiesService.getScriptProperties();
-  if (!force && props.getProperty('SETUP_V') === '4') return;
+  if (!force && props.getProperty('SETUP_V') === '5') return;
   var ss = ss_();
 
   var sessions = makeSheet_(SHEETS.SESSIONS, SESSION_HEADERS, '#1E3A8A');
@@ -430,7 +435,7 @@ function ensureSetup_(force) {
   var def = ss.getSheetByName('Sheet1');
   if (def && def.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(def);
 
-  props.setProperty('SETUP_V', '4');
+  props.setProperty('SETUP_V', '5');
 }
 
 function makeSheet_(name, headers, color) {
