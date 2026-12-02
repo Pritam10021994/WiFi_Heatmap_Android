@@ -76,7 +76,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $INV = [Globalization.CultureInfo]::InvariantCulture
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.0.1'
 $IsWin = ($env:OS -eq 'Windows_NT')
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'results' }
 
@@ -264,7 +264,7 @@ function Get-LowerEvents([long]$fromMs, [long]$toMs) {
                 if (-not $msg) { $msg = ($ev.Properties | ForEach-Object { $_.Value }) -join ', ' }
                 $t = [DateTimeOffset]::new($ev.TimeCreated).ToUnixTimeMilliseconds()
                 $out += [pscustomobject]@{
-                    t = $t; log = $log; id = $ev.Id; msg = $msg
+                    t = $t; log = $log; id = $ev.Id; level = [int]$ev.Level; msg = $msg
                     line = "$($ev.TimeCreated.ToString('MM-dd HH:mm:ss.fff')) $($ev.LevelDisplayName) $(ShortLog $log) [$($ev.Id)]: $(OneLine $msg 400)"
                 }
             }
@@ -279,31 +279,41 @@ function ReasonOf([string]$msg) {
     OneLine (($msg -split "`n")[0]) 200
 }
 
-<# Priority (lowest number wins) – mirrors the Android decoder: association/auth failure > disconnect by AP >
-   DHCPv4 > DHCPv6 > Internet validation (NCSI). #>
-function Decode-Lower($events) {
-    $best = $null; $bp = 99; $evidence = @()
+<# Lower-layer cause for ONE failed iteration (stage-aware, severity-aware). Lowest priority number wins.
+   Informational events (security started/succeeded, DHCP cache match, routine DHCP retries on an iteration
+   that DID get its address) are never reported as a cause. #>
+function Decode-Lower($events, [string]$stage = '') {
+    $WLAN_FAIL = @{ 8002 = 'WLAN connect failed'; 11002 = '802.11 association failed'; 11006 = 'Wi-Fi security (WPA 4-way handshake) failed'; 12013 = '802.1X authentication failed' }
+    $cands = New-Object Collections.ArrayList; $evidence = New-Object Collections.ArrayList
+    $dhcp4Retries = 0; $dhcp6Retries = 0
     foreach ($e in $events) {
+        $lvl = 4; if ($e.PSObject.Properties['level'] -and $e.level) { $lvl = [int]$e.level }      # 1 critical · 2 error · 3 warning · 4 info
         $p = 99; $c = ''
         if ($e.log -like '*WLAN-AutoConfig*') {
-            switch ($e.id) {
-                8002 { $p = 1; $c = "WLAN connect failed – $(ReasonOf $e.msg)" }
-                11002 { $p = 1; $c = "802.11 association failed – $(ReasonOf $e.msg)" }
-                11006 { $p = 1; $c = "Wi-Fi security (WPA handshake) failed – $(ReasonOf $e.msg)" }
-                12013 { $p = 1; $c = "802.1X authentication failed – $(ReasonOf $e.msg)" }
-                11010 { $p = 2; $c = "Wi-Fi security start failed – $(ReasonOf $e.msg)" }
-                8003 { if ($e.msg -notmatch 'disabled|turned off|by the user|adapter') { $p = 3; $c = "Disconnected from AP – $(ReasonOf $e.msg)" } }
-            }
+            if ($WLAN_FAIL.ContainsKey([int]$e.id)) { $p = 1; $c = "$($WLAN_FAIL[[int]$e.id]) – $(ReasonOf $e.msg)" }
+            elseif ($e.id -eq 8003 -and $e.msg -notmatch 'disabled|turned off|by the user|adapter') { $p = 2; $c = "Wi-Fi disconnected after connecting – $(ReasonOf $e.msg)" }
         } elseif ($e.log -like '*Dhcpv6*') {
-            if ($e.log -like '*Admin*' -or $e.msg -match 'fail|timeout|timed out|not able|could not') { $p = 5; $c = "DHCPv6: $(OneLine $e.msg 200)" }
+            if ($lvl -le 3) { $p = 3; $c = "DHCPv6 client $(Ternary ($lvl -le 2) 'error' 'warning'): $(OneLine $e.msg 200)" }
+            elseif ($stage -eq 'IPV6' -and $e.msg -match 'timed out|timeout') { $dhcp6Retries++; [void]$evidence.Add($e.line) }
         } elseif ($e.log -like '*Dhcp-Client*') {
-            if ($e.log -like '*Admin*' -or $e.msg -match 'fail|timeout|timed out|not able|could not|NAK|conflict|APIPA|autoconfig') { $p = 4; $c = "DHCPv4: $(OneLine $e.msg 200)" }
+            if ($lvl -le 3) { $p = 3; $c = "DHCPv4 client $(Ternary ($lvl -le 2) 'error' 'warning'): $(OneLine $e.msg 200)" }
+            elseif ($stage -eq 'IPV4' -and $e.msg -match 'timed out|timeout') { $dhcp4Retries++; [void]$evidence.Add($e.line) }
         } elseif ($e.log -like '*NCSI*') {
-            if ($e.msg -match 'Internet' -and $e.msg -match 'None|Local|NoTraffic|fail|LocalNetwork|Subnet') { $p = 6; $c = "Windows internet check (NCSI): $(OneLine $e.msg 200)" }
+            if ($stage -like 'PING*' -and $e.msg -match 'Internet' -and $e.msg -match '\b(None|LocalNetwork|Local|NoTraffic|Subnet)\b') { $p = 5; $c = "Windows internet check (NCSI) dropped Internet: $(OneLine $e.msg 200)" }
         }
-        if ($p -lt 99) { $evidence += $e.line; if ($p -lt $bp) { $bp = $p; $best = $c } }
+        if ($p -lt 99) { [void]$evidence.Add($e.line); [void]$cands.Add([pscustomobject]@{ p = $p; c = $c }) }
     }
-    [pscustomobject]@{ cause = $(if ($best) { $best } else { '' }); lines = @($evidence | Select-Object -Last 14) }
+    if ($dhcp4Retries -gt 0) { [void]$cands.Add([pscustomobject]@{ p = 4; c = "DHCPv4: $dhcp4Retries DHCP request retries timed out – no DHCPOFFER/ACK received from the ONT" }) }
+    if ($dhcp6Retries -gt 0) { [void]$cands.Add([pscustomobject]@{ p = 4; c = "DHCPv6: $dhcp6Retries DHCPv6 request retries timed out – no Advertise/Reply received from the ONT" }) }
+    $best = $cands | Sort-Object p | Select-Object -First 1
+    $cause = if ($best) { $best.c } else {
+        switch -Wildcard ($stage) {
+            'PING*' { 'No Wi-Fi, DHCP or NCSI error event in this window – the link and addresses were healthy, so the loss is on the IP path (ONT routing/NAT/firewall, upstream, or ICMP rate-limiting)' }
+            'IPV6' { 'No DHCPv6 / Wi-Fi error event logged – SLAAC needs a Router Advertisement, which Windows does not log; check the .pcapng for RA (ICMPv6 type 134)' }
+            default { 'No Wi-Fi / DHCP error event logged by Windows in this window' }
+        }
+    }
+    [pscustomobject]@{ cause = $cause; lines = @($evidence | Select-Object -Last 14) }
 }
 
 # ===================================================================================== ping engines (bound to the Wi-Fi source address)
@@ -966,8 +976,8 @@ try {
         if (-not $it.passed) {
             Start-Sleep -Milliseconds 1500   # let the event logs flush
             $evs = Get-LowerEvents ($(if ($it.wifiOnAt) { $it.wifiOnAt } else { $it.startedAt }) - 300) (NowMs)
-            $d = Decode-Lower $evs
-            $it.logCause = $(if ($d.cause) { $d.cause } else { 'No WLAN/DHCP error events logged by Windows in this window' })
+            $d = Decode-Lower $evs $it.failStage
+            $it.logCause = $d.cause
             $it.logLines = @($d.lines)
         }
         [void]$its.Add($it)
