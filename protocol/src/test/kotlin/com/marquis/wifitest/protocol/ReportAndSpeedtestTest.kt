@@ -272,4 +272,28 @@ class ReportAndSpeedtestTest {
         assertNull(LowerLayerLog.timestamp("garbage"))
         assertNotNull(LowerLayerLog.timestamp(lines[0]))
     }
+
+    @Test fun pingDiagnosisNetworkLostAndPartialLoss() {
+        // exact error seen on OnePlus LE2101 (Android 11), 1 Dec run: network torn down before the ping
+        val gone = PingStats.from("2001:4860:4860::8888", "ICMP", emptyList(), null, 3,
+            "SocketException: Binding socket to network 155 failed: ENONET (Machine is not on the network)")
+        val r1 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(gone, validated = true, hasRoute = false, family = "IPv6"))
+        assertTrue(r1, r1.startsWith("Wi-Fi network lost after IP setup"))
+        // the engine saw the Network disappear before the IPv4 ping (0 sent, no error text)
+        val none = PingStats.from("8.8.8.8", "ICMP", emptyList(), null, 3)
+        val r2 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(none, validated = false, hasRoute = false, family = "IPv4", networkLost = true))
+        assertTrue(r2, r2.startsWith("Wi-Fi network lost after IP setup"))
+        // 4/5 replies must never be called "network unreachable" (old bug)
+        val four = PingStats.from("8.8.8.8", "ICMP", listOf(10.0, 11.0, null, 12.0, 10.0), 900, 4100)
+        val r3 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(four, validated = true, hasRoute = false, family = "IPv4"))
+        assertTrue(r3, r3.startsWith("IPv4 packet loss 20.0% (4/5)"))
+        val r3b = CdDiagnosis.ping(CdDiagnosis.PingEvidence(four, validated = true, hasRoute = false, family = "IPv4", networkLost = true))
+        assertTrue(r3b, r3b.contains("Wi-Fi network lost mid-ping"))
+        // genuine no-route case still detected
+        val lost = PingStats.from("8.8.8.8", "ICMP", listOf(null, null, null), null, 6000)
+        val r4 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(lost, validated = true, hasRoute = false, family = "IPv4"))
+        assertTrue(r4, r4.startsWith("IPv4 network unreachable"))
+        val r5 = CdDiagnosis.ping(CdDiagnosis.PingEvidence(lost, validated = true, hasRoute = true, family = "IPv4"))
+        assertTrue(r5, r5.startsWith("No IPv4 ping replies from 8.8.8.8 although Android validated"))
+    }
 }

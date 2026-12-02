@@ -142,14 +142,24 @@ object CdDiagnosis {
         val validated: Boolean,
         val hasRoute: Boolean,
         val family: String, // "IPv4" | "IPv6"
+        /** The Wi-Fi Network that got the IP addresses was torn down by Android before/while this ping ran. */
+        val networkLost: Boolean = false,
     )
+
+    /** Socket could not be bound because the Network no longer exists (Android tore it down). */
+    fun isNetworkGone(err: String) = err.uppercase().let { "ENONET" in it || "BINDING SOCKET TO NETWORK" in it || "NETWORK LOST" in it }
 
     fun ping(e: PingEvidence): String {
         val s = e.stats
         val err = s.error.uppercase()
+        val gone = e.networkLost || isNetworkGone(err)
         return when {
             s.received == s.sent && s.sent > 0 -> ""
-            "ENETUNREACH" in err || !e.hasRoute -> "${e.family} network unreachable – no ${e.family} default route on Wi-Fi"
+            gone && s.received == 0 ->
+                "Wi-Fi network lost after IP setup – Android tore down the connection before/while pinging ${e.family} (ENONET); " +
+                    "link dropped (deauth, beacon loss, NUD/provisioning loss) – see lower-layer cause"
+            gone -> "${e.family} packet loss ${s.lossPct}% (${s.received}/${s.sent}) – Wi-Fi network lost mid-ping (Android tore down the connection)"
+            s.received == 0 && ("ENETUNREACH" in err || !e.hasRoute) -> "${e.family} network unreachable – no ${e.family} default route on Wi-Fi"
             "EHOSTUNREACH" in err -> "${e.family} host unreachable – ICMP unreachable from ONT/upstream"
             "EMSGSIZE" in err -> "${e.family} packet larger than the path MTU with Don't-Fragment set – reduce packet size or set DF to DONT"
             "DNS OFF" in err.uppercase() -> "${e.family} ping not sent: ${s.error}"

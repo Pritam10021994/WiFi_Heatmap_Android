@@ -399,16 +399,28 @@ class CdEngine(
             setPhase("Waiting for Android to bring up the Wi-Fi network")
             if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not bound to Wi-Fi"
         }
-        val net = link.network
+        val ipNet = link.network
+        var netLost = false
+        var netChanged = false
+        /** Notes when the Wi-Fi Network that got the addresses disappears or is replaced (link dropped after IP setup). */
+        fun watchNet() {
+            val cur = link.network
+            if (ipNet != null && cur != ipNet && !netLost) {
+                netLost = true
+                tl.add(if (cur == null) "Wi-Fi network $ipNet LOST after IP setup" else "Wi-Fi network $ipNet LOST – Android re-created it as $cur")
+            }
+            if (netLost && cur != null && cur != ipNet && !netChanged) { netChanged = true }
+        }
         var ping4: PingStats? = null
         var ping6: PingStats? = null
-        /** Waits [secs] while still watching for Android's internet validation. */
+        /** Waits [secs] while still watching for Android's internet validation and for link loss. */
         suspend fun hold(secs: Int, label: String) {
             if (secs <= 0) return
             val end = System.currentTimeMillis() + secs * 1000L
             setPhase(label, end)
             while (System.currentTimeMillis() < end) {
                 if (validatedAt == null && link.validated()) { validatedAt = System.currentTimeMillis(); tl.add("Android VALIDATED internet") }
+                watchNet()
                 delay(200)
             }
         }
@@ -419,10 +431,13 @@ class CdEngine(
         if (v4At != null && cfg.pingV4) {
             setPhase("Ping IPv4 ${cfg.ipv4Target} (${cfg.pingType})")
             tl.add("Ping ${cfg.ipv4Target} ×${cfg.pingCount} – ${cfg.pingDescribe()}")
+            watchNet()
+            val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv4Target, false, net, cfg)
+                Pinger.ping(cfg.ipv4Target, false, ipNet, cfg)
             }
-            val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(false), "IPv4"))
+            watchNet()
+            val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(false), "IPv4", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping4 = p.copy(reason = r)
             tl.add("Ping IPv4 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
             if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING4; reason = r }
@@ -435,14 +450,21 @@ class CdEngine(
             }
             setPhase("Ping IPv6 ${cfg.ipv6Target} (${cfg.pingType})")
             tl.add("Ping ${cfg.ipv6Target} ×${cfg.pingCount} – ${cfg.pingType}")
+            watchNet()
+            val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv6Target, true, net, cfg)
+                Pinger.ping(cfg.ipv6Target, true, ipNet, cfg)
             }
-            val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(true), "IPv6"))
+            watchNet()
+            val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(true), "IPv6", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping6 = p.copy(reason = r)
             tl.add("Ping IPv6 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
             if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING6; reason = r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
+        }
+        watchNet()
+        if (netLost && stage == CdStage.NONE) {
+            warnings += if (netChanged) "Wi-Fi link dropped after IP setup and Android reconnected (new network)" else "Wi-Fi network lost after IP setup"
         }
         if (validatedAt == null && link.validated()) { validatedAt = System.currentTimeMillis(); tl.add("Android VALIDATED internet") }
         if (validatedAt == null) warnings += "Android did not mark the Wi-Fi network VALIDATED (no internet per Android's connectivity check)"
