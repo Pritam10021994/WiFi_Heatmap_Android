@@ -58,16 +58,29 @@ object Routes {
     const val RADIO = "radio"
     const val SETTINGS = "settings"
     const val CD = "cd"
+    const val UX = "ux"
 }
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
+
+    companion object {
+        /** Deep link from notifications: "ux" opens Test 5. */
+        const val EXTRA_OPEN = "open"
+        val openRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(EXTRA_OPEN)?.let { openRequest.value = it }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // starts the Test Case 3 runtime (resumes slave mode if it was on)
         com.marquis.wifiheatmap.cd.TestRuntime.get(this)
+        intent?.getStringExtra(EXTRA_OPEN)?.let { openRequest.value = it }
         setContent {
             HeatmapTheme {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -113,6 +126,11 @@ private fun AppRoot(vm: AppViewModel) {
         com.marquis.wifiheatmap.cd.TestRuntime.get(ctx).slave.identify.collect { vm.toast("📣 Master is identifying this phone") }
     }
 
+    val open by MainActivity.openRequest.collectAsStateWithLifecycle()
+    LaunchedEffect(open) {
+        if (open == "ux" && vm.user.value != null) { MainActivity.openRequest.value = null; runCatching { nav.navigate(Routes.UX) { launchSingleTop = true } } }
+    }
+
     Box(Modifier.fillMaxSize()) {
         NavHost(nav, startDestination = start) {
             composable(Routes.LOGIN) {
@@ -127,6 +145,7 @@ private fun AppRoot(vm: AppViewModel) {
                     onOpen = { id -> vm.open(id) { s -> nav.navigate(resumeRoute(s)) } },
                     onRadio = { nav.navigate(Routes.RADIO) },
                     onConnDisc = { nav.navigate(Routes.CD) },
+                    onSteering = { nav.navigate(Routes.UX) },
                     onSettings = { nav.navigate(Routes.SETTINGS) },
                     onLogout = {
                         vm.logout()
@@ -156,6 +175,7 @@ private fun AppRoot(vm: AppViewModel) {
             composable(Routes.RADIO) { RadioScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.SETTINGS) { SettingsScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.CD) { CdScreen(vm, onBack = { nav.popBackStack() }) }
+            composable(Routes.UX) { com.marquis.wifiheatmap.ui.screens.UxScreen(vm, onBack = { nav.popBackStack() }) }
         }
 
         SnackbarHost(

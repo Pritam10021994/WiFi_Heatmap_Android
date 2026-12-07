@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
@@ -184,6 +185,7 @@ fun HomeScreen(
     onNewSurvey: () -> Unit,
     onOpen: (String) -> Unit,
     onRadio: () -> Unit,
+    onSteering: () -> Unit = {},
     onConnDisc: () -> Unit,
     onSettings: () -> Unit,
     onLogout: () -> Unit,
@@ -222,6 +224,12 @@ fun HomeScreen(
                 ActionTile(
                     "Connect–Disconnect test", "TC3 · Wi-Fi OFF/ON, auto-connect, IPv4/IPv6 + ping · Master/slave",
                     Icons.Rounded.SyncAlt, Brand.Amber, Modifier.fillMaxWidth(), onConnDisc,
+                )
+            }
+            item {
+                ActionTile(
+                    "Steering under live calls", "Test 5 · band / AP steering over WhatsApp, Zoom, Meet · floating monitor",
+                    Icons.Rounded.Call, Brand.Cyan, Modifier.fillMaxWidth(), onSteering,
                 )
             }
             item {

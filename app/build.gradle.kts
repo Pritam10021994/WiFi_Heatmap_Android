@@ -15,8 +15,8 @@ android {
         // targetSdk 28 on purpose: Android 10+ only lets apps targeting API ≤ 28 switch Wi-Fi OFF/ON
         // (WifiManager.setWifiEnabled) – required by Test Case 3. Internal distribution only (no Play Store).
         targetSdk = 28
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.5.0"
         vectorDrawables { useSupportLibrary = true }
     }
 

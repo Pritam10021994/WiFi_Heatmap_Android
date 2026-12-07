@@ -37,6 +37,8 @@ class TestRuntime private constructor(val app: Context) {
     val store = CdRunStore(app)
     val engine = CdEngine(app, link, store, settings)
     val slave = SlaveAgent(app, settings, engine, link)
+    /** Test 5 – band / AP steering under live calls (overlay). */
+    val ux = com.marquis.wifiheatmap.ux.UxEngine(app, link)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     init {

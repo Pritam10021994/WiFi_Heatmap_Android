@@ -18,7 +18,7 @@ import java.util.concurrent.ConcurrentLinkedDeque
  *   adb shell pm grant com.marquis.wifiheatmap android.permission.READ_LOGS
  * (Android 13+ also shows a one-time "allow access to device logs" prompt when the capture starts.)
  */
-class LogCapture(private val file: File) {
+class LogCapture(private val file: File, private val extraKeep: Regex? = null) {
     private var proc: Process? = null
     private var reader: Thread? = null
     private var writer: BufferedWriter? = null
@@ -44,7 +44,7 @@ class LogCapture(private val file: File) {
         reader = Thread({
             try {
                 p.inputStream.bufferedReader().forEachLine { line ->
-                    if (!LowerLayerLog.KEEP.containsMatchIn(line)) return@forEachLine
+                    if (!LowerLayerLog.KEEP.containsMatchIn(line) && extraKeep?.containsMatchIn(line) != true) return@forEachLine
                     val ts = LowerLayerLog.timestamp(line) ?: System.currentTimeMillis()
                     recent += ts to line
                     while (recent.size > 30_000) recent.pollFirst()
