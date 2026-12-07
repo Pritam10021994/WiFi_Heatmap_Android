@@ -226,21 +226,49 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
             pcapName = if (pcapName.isNotBlank()) "Download/PCAPdroid/$pcapName" else "", dumpsysFiles = dumps.toList(), notes = notes.toList(),
         )
         run = run.copy(summary = UxAnalyzer.summarize(run))
-        val base = "UX_${c.id}_${deviceName().replace(Regex("[^A-Za-z0-9]+"), "-")}_${runId.removePrefix("UX-")}"
+        return writeOutputs(run, runDir)
+    }
+
+    /** Writes run.json, PDF, CSVs (and copies to Downloads/ONT_Heatmaps); updates the results list. */
+    private fun writeOutputs(run: UxRun, dir: File): UxRunInfo {
+        val base = "UX_${run.case.id}_${run.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${run.runId.removePrefix("UX-")}"
         val pdf = UxReport.build(run)
-        File(runDir, "run.json").writeText(Proto.json.encodeToString(UxRun.serializer(), run))
-        File(runDir, "$base.pdf").writeBytes(pdf)
-        File(runDir, "${base}_events.csv").writeText(UxExport.eventsCsv(run))
-        File(runDir, "${base}_samples.csv").writeText(UxExport.samplesCsv(run))
+        val ev = UxExport.eventsCsv(run); val sm = UxExport.samplesCsv(run)
+        File(dir, "run.json").writeText(Proto.json.encodeToString(UxRun.serializer(), run))
+        File(dir, "$base.pdf").writeBytes(pdf)
+        File(dir, "${base}_events.csv").writeText(ev)
+        File(dir, "${base}_samples.csv").writeText(sm)
         // copies in Downloads/ONT_Heatmaps so the tester finds them without the app
         runCatching { Exporters.saveToDownloads(app, "$base.pdf", "application/pdf") { it.write(pdf) } }
-        runCatching { Exporters.saveToDownloads(app, "${base}_events.csv", "text/csv") { it.write(UxExport.eventsCsv(run).toByteArray()) } }
-        runCatching { Exporters.saveToDownloads(app, "${base}_samples.csv", "text/csv") { it.write(UxExport.samplesCsv(run).toByteArray()) } }
-        if (logFile.isNotBlank()) runCatching { val f = File(runDir, logFile); Exporters.saveToDownloads(app, "${base}_wifi.log", "text/plain") { o -> f.inputStream().use { it.copyTo(o) } } }
-        val info = UxRunInfo(runId, c.id, cfg.callApp, startedAt, endedAt, run.summary.verdict, run.summary.bandSteers, run.summary.apSteers,
-            run.summary.maxInterruptMs, runDir.name, run.pcapName, run.summary.reasons)
+        runCatching { Exporters.saveToDownloads(app, "${base}_events.csv", "text/csv") { it.write(ev.toByteArray()) } }
+        runCatching { Exporters.saveToDownloads(app, "${base}_samples.csv", "text/csv") { it.write(sm.toByteArray()) } }
+        if (run.logFile.isNotBlank()) runCatching { val f = File(dir, run.logFile); Exporters.saveToDownloads(app, "${base}_wifi.log", "text/plain") { o -> f.inputStream().use { it.copyTo(o) } } }
+        val info = UxRunInfo(run.runId, run.case.id, run.config.callApp, run.startedAt, run.endedAt, run.summary.verdict, run.summary.bandSteers, run.summary.apSteers,
+            run.summary.maxInterruptMs, dir.name, run.pcapName, run.summary.reasons)
         saveIndex(listOf(info) + loadIndex().filter { it.runId != info.runId })
+        _runs.value = loadIndex()
         return info
+    }
+
+    /**
+     * Imports a Wi-Fi log captured outside the app (adb `logcat -f` on the phone, or `adb logcat` on a PC) into a finished
+     * run: evidence + steering mechanism per event, new verdict, regenerated PDF / CSVs. Works without the READ_LOGS grant.
+     */
+    fun importLog(info: UxRunInfo, uri: android.net.Uri, onDone: (String) -> Unit) {
+        scope.launch {
+            val msg = runCatching {
+                val run = loadRun(info) ?: error("run data not found")
+                val (nr, kept) = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { r -> UxAnalyzer.withLog(run, r.lineSequence()) }
+                    ?: error("cannot open the file")
+                if (kept.isEmpty()) error("no Wi-Fi lines from ${Ux.date(run.startedAt)} – ${Ux.date(run.endedAt)} in that file (wrong log or phone clock?)")
+                val dir = File(root, info.dir)
+                val logName = "${run.runId}_imported.log"
+                File(dir, logName).writeText(kept.joinToString("\n", postfix = "\n"))
+                val out = writeOutputs(nr.copy(logFile = logName), dir)
+                "Log added: ${kept.size} Wi-Fi lines · verdict ${out.verdict}"
+            }.getOrElse { "Import failed: ${it.message}" }
+            kotlinx.coroutines.withContext(Dispatchers.Main) { onDone(msg) }
+        }
     }
 
     fun files(info: UxRunInfo): List<File> = File(root, info.dir).listFiles()?.filter { it.name != "run.json" }?.sortedBy { it.name } ?: emptyList()

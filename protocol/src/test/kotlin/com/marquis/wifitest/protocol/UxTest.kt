@@ -107,6 +107,31 @@ class UxTest {
         assertEquals(r.events.size, Proto.json.decodeFromString(UxRun.serializer(), json).events.size)
     }
 
+    @Test fun importedLogAddsEvidence() {
+        val base = simulate(UxConfig(caseId = "ONT_MESH_1"))
+        val bare = base.copy(events = base.events.map { it.copy(evidence = emptyList(), mechanism = "") })
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+        val band = bare.events.first { it.type == UxEventType.BAND_STEER }
+        val ap = bare.events.first { it.type == UxEventType.AP_STEER }
+        val log = sequenceOf(
+            "--------- beginning of main",
+            "${fmt.format(java.util.Date(band.t - 800))}  1000  2000 D wpa_supplicant: wlan0: WNM: BSS Transition Management Request: dialog_token=3 req_mode=0x1",
+            "${fmt.format(java.util.Date(band.t - 300))}  1000  2000 I wpa_supplicant: wlan0: CTRL-EVENT-CONNECTED - Connection to a4:c6:4f:12:ad:e9 completed",
+            "${fmt.format(java.util.Date(ap.t + 100))}  1000  2000 I wpa_supplicant: wlan0: CTRL-EVENT-DISCONNECTED bssid=a4:c6:4f:12:ad:e9 reason=12",
+            "${fmt.format(java.util.Date(band.t))}  1000  2000 I SomeApp: unrelated line",
+            "01-01 00:00:00.000  1000  2000 I wpa_supplicant: wlan0: CTRL-EVENT-CONNECTED outside the run window",
+        )
+        val (r, kept) = UxAnalyzer.withLog(bare, log)
+        assertEquals(3, kept.size)
+        val b2 = r.events.first { it.type == UxEventType.BAND_STEER }
+        assertTrue(b2.mechanism, b2.mechanism.startsWith("802.11v BTM"))
+        assertEquals(2, b2.evidence.size)
+        val a2 = r.events.first { it.type == UxEventType.AP_STEER }
+        assertTrue(a2.mechanism, a2.mechanism.startsWith("Kicked by the AP"))
+        assertEquals("PASS", r.summary.verdict)
+        assertTrue(r.notes.last().startsWith("Wi-Fi log imported"))
+    }
+
     @Test fun noSteerIsFail() {
         val cfg = UxConfig(caseId = "ONT_MESH_10")
         val det = SteeringDetector(ApNamer(emptyMap()), cfg)

@@ -442,6 +442,30 @@ object UxAnalyzer {
         )
     }
 
+    /**
+     * Re-analyses a finished run with a Wi-Fi log captured outside the app (e.g. `logcat -f` started over adb when the
+     * READ_LOGS grant is blocked by the phone maker). Keeps only Wi-Fi / steering lines inside the run window
+     * (±60 s), attaches the evidence to every event and recomputes the verdict. Returns the new run + kept lines.
+     */
+    fun withLog(run: UxRun, lines: Sequence<String>): Pair<UxRun, List<String>> {
+        val from = run.startedAt - 60_000; val to = run.endedAt + 60_000
+        val kept = ArrayList<Pair<Long, String>>()
+        for (l in lines) {
+            if (!LowerLayerLog.KEEP.containsMatchIn(l) && !SteeringLog.KEEP.containsMatchIn(l)) continue
+            val t = LowerLayerLog.timestamp(l, run.endedAt + 3_600_000) ?: continue
+            if (t in from..to) kept += t to l
+        }
+        val probes = run.probes; val samples = run.samples
+        val ev = run.events.map { e ->
+            if (e.isSteer || e.type == UxEventType.RECONNECT || e.type == UxEventType.DISCONNECT)
+                enrich(e, probes, samples, run.config, SteeringLog.relevant(LowerLayerLog.window(kept, e.t - 6000, e.t + 3000)))
+            else e
+        }
+        val r = run.copy(events = ev, logLines = kept.size, notes = run.notes.filterNot { it.startsWith("Device Wi-Fi log not captured") } +
+            "Wi-Fi log imported after the test (${kept.size} Wi-Fi/steering lines)")
+        return r.copy(summary = summarize(r)) to kept.map { it.second }
+    }
+
     private fun pct(a: Long, b: Long) = if (b <= 0) "-" else "${(a * 100.0 / b).roundToInt()}%"
 
     fun timeShare(samples: List<UxSample>, namer: ApNamer): List<Pair<String, Long>> {

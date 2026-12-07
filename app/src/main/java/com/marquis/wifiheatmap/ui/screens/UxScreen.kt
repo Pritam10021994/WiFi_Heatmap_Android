@@ -82,6 +82,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/** Phone-side logcat started over adb: runs as the shell user, so it needs no READ_LOGS grant and keeps running after unplugging. */
+private const val PHONE_LOG_START = "adb shell \"setsid nohup logcat -b main,system,events,radio,crash -v threadtime -f /sdcard/Download/ux_wifi.log </dev/null >/dev/null 2>&1 &\""
+private const val PHONE_LOG_STOP = "adb shell pkill -f ux_wifi.log"
 private const val DUMP_CMD = "adb shell pm grant com.marquis.wifiheatmap android.permission.DUMP"
 
 /** One scanned radio for the AP-naming card. */
@@ -132,6 +135,11 @@ fun UxScreen(vm: AppViewModel, onBack: () -> Unit) {
     }
     fun begin(pcap: String) {
         if (eng.start(cfg, vm.user.value ?: "", pcap)) { vm.toast("Test 5 recording – start the ${cfg.callApp} call, then move between ONT / mesh"); launchCallApp() }
+    }
+    var importFor by remember { mutableStateOf<UxRunInfo?>(null) }
+    val logPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val r = importFor
+        if (uri != null && r != null) { vm.toast("Reading the Wi-Fi log…"); eng.importLog(r, uri) { vm.toast(it) } }
     }
     var pendingPcap by remember { mutableStateOf("") }
     val pcapLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -228,7 +236,13 @@ fun UxScreen(vm: AppViewModel, onBack: () -> Unit) {
                 SectionCard(title = "STEP 4 · DEVICE WI-FI LOGS & WIRESHARK") {
                     ToggleRow("Device Wi-Fi log (logcat)", if (logOk) "wpa_supplicant, Wi-Fi framework, roam / BTM / deauth lines → .log + evidence in the report" else "Needs a one-time grant from a PC (below)",
                         cfg.logcat) { setCfg(cfg.copy(logcat = it)) }
-                    if (!logOk) CmdRow(LogCapture.GRANT_CMD) { clip.setText(AnnotatedString(it)); vm.toast("Copied") }
+                    if (!logOk) {
+                        CmdRow(LogCapture.GRANT_CMD) { clip.setText(AnnotatedString(it)); vm.toast("Copied") }
+                        Text("Grant refused (OnePlus / OPPO / Realme / Xiaomi: \"GRANT_RUNTIME_PERMISSIONS\")? No problem – let the phone log by itself: run Phone_WiFi_Log_Start.bat on the PC before the test and " +
+                            "Phone_WiFi_Log_Stop.bat after it, then tap \"Add Wi-Fi log\" on the result and pick the .log from Download.", color = Brand.Amber, fontSize = 12.sp)
+                        CmdRow(PHONE_LOG_START) { clip.setText(AnnotatedString(it)); vm.toast("Copied") }
+                        CmdRow(PHONE_LOG_STOP) { clip.setText(AnnotatedString(it)); vm.toast("Copied") }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("For 802.11k/v/r detail turn on Developer options → Enable Wi-Fi verbose logging. Full driver logs: Developer options → Take bug report.",
                             color = Brand.Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -278,6 +292,7 @@ fun UxScreen(vm: AppViewModel, onBack: () -> Unit) {
                 RunCard(r,
                     onOpen = { openPdf(ctx, eng.files(r)) { vm.toast(it) } },
                     onShare = { Exporters.shareFiles(ctx, eng.files(r), "Test5 ${r.caseId} ${r.verdict}") },
+                    onImport = { importFor = r; runCatching { logPicker.launch(arrayOf("text/*", "application/octet-stream", "*/*")) } },
                     onDelete = { eng.delete(r) })
             }
         }
@@ -376,7 +391,7 @@ private fun PermRow(title: String, ok: Boolean, required: Boolean, onGrant: () -
 }
 
 @Composable
-private fun RunCard(r: UxRunInfo, onOpen: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
+private fun RunCard(r: UxRunInfo, onOpen: () -> Unit, onShare: () -> Unit, onImport: () -> Unit, onDelete: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     SectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -391,7 +406,8 @@ private fun RunCard(r: UxRunInfo, onOpen: () -> Unit, onShare: () -> Unit, onDel
         r.reasons.take(2).forEach { Text("• $it", color = Brand.Red, fontSize = 12.sp) }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = onOpen) { Text("Open PDF") }
-            TextButton(onClick = onShare) { Text("Share all") }
+            TextButton(onClick = onShare) { Text("Share") }
+            TextButton(onClick = onImport) { Text("Add Wi-Fi log") }
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { if (confirm) onDelete() else confirm = true }) { Text(if (confirm) "Confirm delete" else "Delete", color = Brand.Red) }
         }
