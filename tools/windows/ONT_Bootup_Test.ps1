@@ -1019,6 +1019,7 @@ try {
             # with the ONT DHCP server afterwards. The real allocation is the DHCPACK time (Windows keeps whole seconds).
             if ($r.leaseFresh -and ($r.v4At - $r.upAt) -le 1000 -and $d.leaseObtained -gt $r.v4At) {
                 $r.v4CachedAt = $r.v4At; $r.v4At = [long]$d.leaseObtained
+                if ($it.ontReadyAt -eq $r.v4CachedAt) { $it.ontReadyAt = $r.v4At }
                 $it.timeline += [pscustomobject]@{ t = $r.v4At; event = "$($MNAME[$r.medium]) DHCPACK from the ONT (IPv4 $($r.v4) confirmed)" }
                 $it.timeline = @($it.timeline | Sort-Object t)
             }
