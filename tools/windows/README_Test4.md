@@ -9,7 +9,7 @@ each boot-up.
    ONT WiFi Heatmap → **ONT boot-up cycle (Test 4)** and start it with the same number of iterations.
    (The laptop Wi-Fi can be measured too – tick *Connect automatically* on its Wi-Fi profile.)
 2. Double-click `Run_Test4.bat`. It asks first **how many ONT boot-ups to capture** (Enter = 10), whether to
-   also measure the laptop Wi-Fi, then the ONT IP, whether IPv6 is mandatory, the marker file and the ONT details.
+   also measure the laptop Wi-Fi, then the ONT IP, whether IPv6 is mandatory and the ONT details.
    There is **no ONT SSH / Telnet / GUI login** in this test.
 3. Start or keep running your power script. Ctrl+C stops the test, and the results so far are kept.
 
