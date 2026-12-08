@@ -14,8 +14,7 @@ each boot-up.
 3. Start or keep running your power script. Ctrl+C stops the test, and the results so far are kept.
 
 ## What is measured per boot, per medium (Ethernet and Wi-Fi)
-- ONT power loss, and the number of power cuts seen in the cycle.
-- T0, the ONT power-ON time.
+- ONT power loss, the number of power cuts seen in the cycle, and T0 (the ONT detected ON).
 - Link up or Wi-Fi association, with the SSID, BSSID, band, channel, RSSI and rate.
 - IPv4: obtained yes/no, time from T0 and from link-up, gateway, DNS, DHCP server and lease. Also whether a new
   DHCP lease was issued after the boot (Windows `DHCPLeaseObtained`). APIPA is flagged.
@@ -25,19 +24,11 @@ each boot-up.
 - **10 × ping to 8.8.8.8 and 10 × ping to 2001:4860:4860::8888 with a 1000 ms gap**, sent from each medium's
   own address. All series run in parallel.
 
-## ONT power-ON time (T0) – recommended: a marker file
-Without a marker, T0 is estimated as *last power cut seen + 2 s*. The laptop cannot see a power cut while the
-ONT's Ethernet port is still down. If the ONT was cut again during a short ON window (3–10 s), the estimate is
-early by that window.
-
-For the exact time, have the power script write a marker file right after the **final** power-ON. Then run the
-test with `-PowerOnMarker C:\pdu\ont_on.txt`.
-
-| Power script | Line to add after the final power-ON |
-|---|---|
-| Python | `open(r"C:\pdu\ont_on.txt","w").write(str(int(time.time()*1000)))` |
-| PowerShell | `[DateTimeOffset]::Now.ToUnixTimeMilliseconds() \| Set-Content C:\pdu\ont_on.txt` |
-| Batch | `echo on> C:\pdu\ont_on.txt` (the file time is used) |
+## ONT ON time (T0)
+T0 is the moment **the client itself detects the ONT is back ON**. For the laptop that is the first link-up after
+the power cut: the Ethernet link, or the laptop Wi-Fi association if that comes first. For the phone it is the
+Wi-Fi association. Every "(s from ONT ON)" column counts from T0. *Power loss at* and *ONT ON (T0)* are both in
+the CSV, so OFF time + boot-to-link = T0 − power loss. No marker file or power-script change is needed.
 
 ## Outputs (`results\<PC>_<RunId>\`)
 - `ONT_Bootup_….csv`: one row per boot × medium, with 75 columns including the KPI verdicts and the root cause.
@@ -48,7 +39,7 @@ test with `-PowerOnMarker C:\pdu\ont_on.txt`.
 ## Examples
 ```
 Run_Test4.bat
-Run_Test4.bat -Iterations 250 -PowerOnMarker C:\pdu\ont_on.txt
+Run_Test4.bat -Iterations 250
 Run_Test4.bat -Iterations 20 -WifiAdapter none            (Ethernet only)
 Run_Test4.bat -Iterations 20 -Ipv6Optional -WifiKick
 powershell -File ONT_Bootup_Test.ps1 -Demo                (sample report, touches nothing)

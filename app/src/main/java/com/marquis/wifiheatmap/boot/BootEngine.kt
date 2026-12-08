@@ -131,8 +131,7 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
         val its = ArrayList<BootIteration>()
         var capture: LogCapture? = null
         if (LogCapture.permitted(app)) capture = LogCapture(File(dir, "$runId.log")).takeIf { it.start() }
-        val t0Method = "last Wi-Fi loss seen by the phone + ${cfg.offGapSec} s (estimate – the phone sees the AP vanish a few seconds after the power cut; " +
-            "the laptop on Ethernet sees the cut instantly)"
+        val t0Method = "the moment the phone detects the ONT is ON again = first Wi-Fi association after the power loss"
         fun runObj(stopped: String) = BootRun(runId, "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}", "${Build.MANUFACTURER} ${Build.MODEL}",
             "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", "$adapter · $mac", ontIp, ontModel(), ontFirmware(), tester, startedAt, System.currentTimeMillis(),
             stopped, t0Method, cfg, its.toList())
@@ -163,7 +162,8 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
                     pings(l, cfg)
                 }
                 l.endedAt = System.currentTimeMillis()
-                var it = Boot.evaluate(BootIteration(i, l.lossAt, l.cuts.toList(), l.t0, if (l.t0 > 0) "last Wi-Fi loss + ${cfg.offGapSec} s (estimate)" else "", l.ontReady, 0,
+                l.t0 = l.m.upAt
+                var it = Boot.evaluate(BootIteration(i, l.lossAt, l.cuts.toList(), l.t0, if (l.t0 > 0) "Wi-Fi associated (ONT detected ON)" else "ONT not detected ON", l.ontReady, 0,
                     l.endedAt, l.aborted, listOf(l.m), l.tl.toList()), cfg, ontIp)
                 val m = it.media.first()
                 if (!m.passed && capture != null) {
@@ -204,8 +204,8 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
         val one = CdConfig(pingCount = 1, pingTimeoutMs = 900, pingIntervalMs = 100)
         while (coroutineContext.isActive) {
             val now = System.currentTimeMillis()
-            l.t0 = l.lastCut + cfg.offGapSec * 1000L
             var m = l.m
+            l.t0 = m.upAt                       // T0 = the phone detects the ONT is ON (Wi-Fi associated)
             if (!connected()) {
                 if (m.upAt > 0) {
                     if (l.ontReady > 0) { tl(l, "Wi-Fi lost again after the ONT was up → next power cycle"); probes.values.forEach { it.cancel() }; return now }
@@ -220,7 +220,7 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
                     val i = link.info()
                     m = m.copy(upAt = now, ssid = link.cleanSsid(i?.ssid), bssid = i?.bssid?.lowercase() ?: "", band = Ux.bandOf(i?.frequency ?: 0),
                         channel = Ux.channelOf(i?.frequency ?: 0), rssi = i?.rssi ?: 0, speedMbps = i?.linkSpeed ?: 0)
-                    l.m = m; tl(l, "Wi-Fi connected ${m.ssid} ${m.band} ch${m.channel} ${m.rssi} dBm")
+                    l.m = m; l.t0 = now; tl(l, "ONT detected ON – Wi-Fi connected ${m.ssid} ${m.band} ch${m.channel} ${m.rssi} dBm (${(now - l.lossAt) / 1000} s after the power loss)")
                 }
                 val v4 = link.ipv4()
                 if (v4.isNotBlank()) {
@@ -272,9 +272,9 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
                 if (doneSince == 0L) doneSince = now
                 if (r.ncsi4At > 0 || now - doneSince > 20_000) break
             }
-            if (now - l.t0 > cfg.bootTimeoutSec * 1000L) { tl(l, "boot timeout (${cfg.bootTimeoutSec} s from ONT ON)"); break }
+            if (now - l.lastCut > cfg.bootTimeoutSec * 1000L) { tl(l, "boot timeout (${cfg.bootTimeoutSec} s after the power loss)"); break }
             phase(when {
-                r.upAt == 0L -> "ONT booting – waiting for Wi-Fi (${(now - l.t0) / 1000} s)…"
+                r.upAt == 0L -> "ONT off / booting – waiting for the ONT Wi-Fi (${(now - l.lastCut) / 1000} s)…"
                 r.v4At == 0L -> "Connected – waiting for IPv4…"
                 r.inet4At == 0L || r.gwReplyAt == 0L -> "IPv4 ${r.v4} – waiting for the ONT / Internet IPv4…"
                 r.v6At == 0L -> "Waiting for IPv6…"

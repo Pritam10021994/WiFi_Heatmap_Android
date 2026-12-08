@@ -15,8 +15,8 @@ import kotlin.math.roundToInt
 @Serializable
 data class BootConfig(
     val iterations: Int = 10,
-    val bootTimeoutSec: Int = 300,       // from T0: link + IPv4 + IPv6 + Internet
-    val offGapSec: Int = 2,              // power cut → power ON gap of the PDU script (flow chart)
+    val bootTimeoutSec: Int = 300,       // from the power loss: ONT back + IPv4 + IPv6 + Internet
+    val offGapSec: Int = 2,              // unused (kept for saved settings); T0 = the client detects the ONT ON
     val settleSec: Int = 5,              // after everything is up, before the pings
     val ipv6Optional: Boolean = false,
     val ipv4Target: String = "8.8.8.8",
@@ -26,7 +26,7 @@ data class BootConfig(
     val pingTimeoutMs: Int = 1000,
     val waitDownTimeoutSec: Int = 0,     // 0 = wait for the power script forever
 ) {
-    fun text() = "$iterations boot-ups · boot timeout $bootTimeoutSec s · off gap $offGapSec s · settle $settleSec s · ping $pingCount × v4 $ipv4Target + v6 $ipv6Target, " +
+    fun text() = "$iterations boot-ups · boot timeout $bootTimeoutSec s · settle $settleSec s · ping $pingCount × v4 $ipv4Target + v6 $ipv6Target, " +
         "gap $pingIntervalMs ms, timeout $pingTimeoutMs ms" + if (ipv6Optional) " · IPv6 optional" else ""
 }
 
@@ -123,7 +123,12 @@ object Boot {
             k["PING4"] = if (r.ping4 == null) "NR" else if (r.ping4.received > 0) "PASS" else "FAIL"
             k["PING6"] = if (r.ping6 == null) "NR" else if (r.ping6.received > 0) "PASS" else if (cfg.ipv6Optional) "WARN" else "FAIL"
             val fail = listOf("LINK", "IPV4", "IPV6", "INET4", "INET6", "PING4", "PING6").firstOrNull { k[it] == "FAIL" }
-            val lim = if (it.aborted.isNotBlank()) "before the ONT went down again (${sec(rel(it.endedAt, t0))} s after ONT ON – next power cycle)" else "within ${cfg.bootTimeoutSec} s of ONT ON"
+            val lim = when {
+                it.aborted.isNotBlank() && t0 > 0 -> "before the ONT went down again (${sec(rel(it.endedAt, t0))} s after ONT ON – next power cycle)"
+                it.aborted.isNotBlank() -> "before the ONT went down again (next power cycle)"
+                t0 > 0 -> "within ${cfg.bootTimeoutSec} s of the power loss"
+                else -> "within ${cfg.bootTimeoutSec} s of the power loss – the ONT was never detected ON"
+            }
             val why = when (fail) {
                 "LINK" -> if (r.medium == "WIFI") "Wi-Fi did not reconnect to the ONT $lim (SSID not back / auto-connect)" else "Ethernet link did not come up $lim"
                 "IPV4" -> if (r.apipaAt > 0) "Only APIPA – the ONT DHCP server did not answer $lim" else "No IPv4 address from the ONT $lim"
@@ -266,7 +271,7 @@ object BootReport {
         val sc = listOf("KPI" to 220.0, "Min" to 70.0, "Avg" to 70.0, "Max" to 70.0, "n" to 93.0)
         th(p, c, sc)
         val rows = listOf<Pair<String, (BootIteration, BootMedium) -> Long?>>(
-            "Wi-Fi associated (link up)" to { i, r -> Boot.rel(r.upAt, i.t0) },
+            "Power loss → ONT detected ON (Wi-Fi back)" to { i, _ -> Boot.rel(i.t0, i.lossAt) },
             "IPv4 address" to { i, r -> Boot.rel(r.v4At, i.t0) },
             "IPv4 after association" to { _, r -> Boot.rel(r.v4At, r.upAt) },
             "Global IPv6 address" to { i, r -> Boot.rel(r.v6At, i.t0) },
@@ -281,7 +286,7 @@ object BootReport {
         listOf("Ping IPv4 avg RTT (ms)" to { r: BootMedium -> r.ping4?.avgMs }, "Ping IPv6 avg RTT (ms)" to { r: BootMedium -> r.ping6?.avgMs }).forEach { (l, f) ->
             tr(p, c, sc, listOf(l) + Boot.stat(its.map { it.media.firstOrNull()?.let(f) }))
         }
-        p.text(M, c.y + 2, p.fit("T0 = ONT power-ON: ${run.t0Method}", p.pageWidth - 2 * M, 7.6), 7.6, color = MUTED); c.y += 14
+        p.text(M, c.y + 2, p.fit("T0 = ONT ON: ${run.t0Method}", p.pageWidth - 2 * M, 7.6), 7.6, color = MUTED); c.y += 14
 
         ensure(p, c, 230.0, sub)
         section(p, c, "Address allocation and Internet-up time per boot (s after ONT ON)")
@@ -305,14 +310,14 @@ object BootReport {
 
         ensure(p, c, 60.0, sub)
         section(p, c, "Iterations")
-        val ic = listOf("#" to 18.0, "Result" to 62.0, "Cuts" to 24.0, "Link" to 32.0, "IPv4" to 32.0, "IPv6" to 32.0, "LAN gw" to 34.0, "Inet v4" to 36.0,
+        val ic = listOf("#" to 18.0, "Result" to 62.0, "Cuts" to 24.0, "OFF→ON" to 32.0, "IPv4" to 32.0, "IPv6" to 32.0, "LAN gw" to 34.0, "Inet v4" to 36.0,
             "Inet v6" to 36.0, "Valid." to 32.0, "Ping4" to 47.0, "Ping6" to 47.0, "Address / AP" to 91.0)
         th(p, c, ic)
         its.forEach { it ->
             val r = it.media.firstOrNull() ?: return@forEach
             ensure(p, c, 14.0, sub); if (c.y < 100) th(p, c, ic)
             val t0 = it.t0
-            tr(p, c, ic, listOf("${it.index}", if (r.passed) "PASS" else "FAIL " + (Boot.STAGE[r.failStage] ?: ""), "${it.cuts.size}", Boot.sec(Boot.rel(r.upAt, t0)),
+            tr(p, c, ic, listOf("${it.index}", if (r.passed) "PASS" else "FAIL " + (Boot.STAGE[r.failStage] ?: ""), "${it.cuts.size}", Boot.sec(Boot.rel(t0, it.lossAt)),
                 Boot.sec(Boot.rel(r.v4At, t0)), Boot.sec(Boot.rel(r.v6At, t0)), Boot.sec(Boot.rel(r.gwReplyAt, t0)), Boot.sec(Boot.rel(r.inet4At, t0)),
                 Boot.sec(Boot.rel(r.inet6At, t0)), Boot.sec(Boot.rel(r.ncsi4At, t0)),
                 r.ping4?.let { "${it.received}/${it.sent} ${it.avgMs?.let { a -> String.format(Locale.US, "%.0f", a) } ?: "-"}ms" } ?: "-",
@@ -322,14 +327,14 @@ object BootReport {
             if (r.reason.isNotBlank()) { ensure(p, c, 12.0, sub); p.text(M + 20, c.y - 1, p.fit(r.reason, p.pageWidth - 2 * M - 20, 7.0), 7.0, color = RED); c.y += 11 }
             if (r.warnings.isNotEmpty()) { ensure(p, c, 12.0, sub); p.text(M + 20, c.y - 1, p.fit("! " + r.warnings.joinToString("; "), p.pageWidth - 2 * M - 20, 7.0), 7.0, color = AMBER); c.y += 11 }
         }
-        p.text(M, c.y + 2, "Times in seconds after ONT power-ON (T0). Valid. = Android network validation (Android's equivalent of Windows NCSI).", 7.4, color = MUTED); c.y += 16
+        p.text(M, c.y + 2, "OFF→ON = power loss → ONT detected ON (s). Other times in seconds after T0. Valid. = Android validation (Windows NCSI equivalent).", 7.4, color = MUTED); c.y += 16
 
         ensure(p, c, 140.0, sub)
         section(p, c, "Setup and agenda")
         listOf("Phone" to "${run.deviceName} · ${run.deviceModel} · ${run.os}", "Wi-Fi" to run.adapter, "ONT" to "${run.ontModel} ${run.ontFirmware} · LAN IP ${run.ontIp}",
             "ONT power" to "External PDU / APC power script (flow chart). Not controlled by the app. No ONT SSH / GUI login.",
             "T0" to run.t0Method, "Configuration" to run.config.text(), "Tester" to run.tester,
-            "Agenda" to "Wait for ONT power loss (Wi-Fi lost) → from ONT power-ON: association, IPv4 (DHCP), global IPv6 (SLAAC), ONT LAN reply, Internet IPv4 / IPv6 first reply, " +
+            "Agenda" to "Wait for ONT power loss (Wi-Fi lost) → ONT detected ON when the Wi-Fi associates (T0) → from T0: IPv4 (DHCP), global IPv6 (SLAAC), ONT LAN reply, Internet IPv4 / IPv6 first reply, " +
                 "Android validation → ${run.config.pingCount} pings to ${run.config.ipv4Target} and ${run.config.ipv6Target} at ${run.config.pingIntervalMs} ms → next power cycle.")
             .forEach { (k, v) -> ensure(p, c, 12.0, sub); p.text(M, c.y, k, 8.0, color = MUTED); c.y = p.paragraph(M + 90, c.y, v, p.pageWidth - 2 * M - 90, 8.0) + 3 }
 

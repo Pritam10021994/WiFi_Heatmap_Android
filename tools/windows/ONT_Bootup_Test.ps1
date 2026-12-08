@@ -10,8 +10,8 @@
 
       1. Wait for the ONT to go down    – Ethernet link loss (and Wi-Fi loss). Every further cut in the same
                                           cycle (flow chart: ON X s → cut → 2 s → ON …) is counted.
-      2. ONT power-ON reference (T0)    – marker file written by the power script (exact), otherwise
-                                          last power cut + -OffGapSec (2 s, as in the flow chart).
+      2. ONT power-ON (T0)              – the moment the laptop detects the ONT is back ON: the first link-up
+                                          after the power cut (Ethernet link, or Wi-Fi association if first).
       3. Boot-up, per medium            – link up, IPv4 (DHCP) and global IPv6 (SLAAC / DHCPv6) with times
                                           from T0 and from link-up, gateway, DNS, DHCP lease (new / reused),
                                           ONT LAN reachable, Internet IPv4 / IPv6 (first reply from the
@@ -29,7 +29,7 @@
 .EXAMPLE
     .\ONT_Bootup_Test.ps1 -Iterations 10 -WifiAdapter none -OntModel gnx46     # Ethernet only
 .EXAMPLE
-    .\ONT_Bootup_Test.ps1 -Iterations 250 -PowerOnMarker C:\pdu\ont_on.txt
+    .\ONT_Bootup_Test.ps1 -Iterations 250
 .EXAMPLE
     .\ONT_Bootup_Test.ps1 -Demo                                   # sample report, touches nothing
 #>
@@ -41,10 +41,8 @@ param(
     [string]$WifiAdapter = '',             # Wi-Fi adapter name (auto);   'none' = skip Wi-Fi
     [string]$OntIp = '',                   # ONT LAN IP (auto = current gateway, else 192.168.1.1)
     # ---------------- boot detection / timing
-    [int]$OffGapSec = 2,                   # power-cut → power-ON delay of the power script (flow chart: 2 s)
-    [string]$PowerOnMarker = '',           # file the power script writes/touches at the final power ON (exact T0)
     [int]$WaitDownTimeoutSec = 0,          # 0 = wait for the power script forever
-    [int]$BootTimeoutSec = 300,            # from T0: limit for link + IPv4 + IPv6 + Internet on every medium
+    [int]$BootTimeoutSec = 300,            # from the last power cut: limit for link + IPv4 + IPv6 + Internet on every medium
     [int]$SettleSec = 5,                   # after everything is up, before the pings
     [switch]$Ipv6Optional,                 # IPv6 missing = warning instead of FAIL
     [switch]$WifiKick,                     # if Wi-Fi has not reconnected 30 s after Ethernet got IPv4, 'netsh wlan connect'
@@ -394,26 +392,23 @@ function Reset-Medium($r) {
 function Rel($at, $ref) { if ($at -gt 0 -and $ref -gt 0) { [long]($at - $ref) } else { $null } }
 function TL($it, [string]$ev) { $it.timeline += [pscustomobject]@{ t = (NowMs); event = $ev } }
 
-function Read-Marker {
-    if (-not $PowerOnMarker -or -not (Test-Path -LiteralPath $PowerOnMarker)) { return 0 }
-    try {
-        $fi = Get-Item -LiteralPath $PowerOnMarker
-        $txt = ''; if ($fi.Length -lt 200) { $txt = ([IO.File]::ReadAllText($fi.FullName)).Trim() }
-        $d = [datetime]::MinValue
-        if ($txt -match '^\d{13}$') { return [long]$txt }
-        if ($txt -match '^\d{10}(\.\d+)?$') { return [long]([double]$txt * 1000) }
-        if ($txt -and [datetime]::TryParse($txt, $INV, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$d)) { return [DateTimeOffset]::new($d).ToUnixTimeMilliseconds() }
-        return [DateTimeOffset]::new($fi.LastWriteTime).ToUnixTimeMilliseconds()
-    } catch { 0 }
-}
-
 function New-Iteration([int]$i) {
     $md = [ordered]@{}; foreach ($m in $MEDIA) { if ($script:Med.ContainsKey($m)) { $md[$m] = New-MediumResult $m } }
     [pscustomobject][ordered]@{
-        index = $i; watchFrom = (NowMs); lossAt = 0; cuts = @(); lastCutAt = 0; t0 = 0; t0Source = ''; markerAt = 0
+        index = $i; watchFrom = (NowMs); lossAt = 0; cuts = @(); lastCutAt = 0; t0 = 0; t0Source = ''
         ontReadyAt = 0; bootDoneAt = 0; endedAt = 0; media = $md; timeline = @(); ont = $null; ontErrors = @(); ontRawFiles = @()
         ontBootAt = 0; ontUptimeSec = $null; passed = $false; summary = ''; aborted = ''
     }
+}
+
+<# T0 = the laptop detects the ONT is ON again: the first link-up (any medium) after the last power cut. #>
+function Set-T0($it) {
+    $it.t0 = 0; $it.t0Source = ''
+    foreach ($mm in @($it.media.Keys)) {
+        $u = $it.media[$mm].upAt
+        if ($u -gt 0 -and ($it.t0 -eq 0 -or $u -lt $it.t0)) { $it.t0 = $u; $it.t0Source = "$($MNAME[$mm]) $(Ternary ($mm -eq 'WIFI') 'associated' 'link up') (ONT detected ON)" }
+    }
+    if (-not $it.t0) { $it.t0Source = 'ONT not detected ON' }
 }
 
 function Primary { if ($script:Med.ContainsKey('ETH')) { 'ETH' } else { 'WIFI' } }
@@ -448,10 +443,7 @@ function Watch-Boot($it) {
     while ($true) {
         $now = NowMs
         # ---- ONT power-ON reference
-        $mk = Read-Marker
-        if ($mk -gt ($it.lossAt - 1000) -and $mk -le $now + 1000 -and -not $it.ontReadyAt) { $it.markerAt = $mk }
-        if ($it.markerAt) { $it.t0 = $it.markerAt; $it.t0Source = 'marker file from the power script (exact)' }
-        else { $it.t0 = $it.lastCutAt + $OffGapSec * 1000L; $it.t0Source = "last power cut seen + $OffGapSec s (estimate)" }
+        Set-T0 $it
         foreach ($m in @($it.media.Keys)) {
             $r = $it.media[$m]; $st = MediaState $m
             if (-not $st.up) {
@@ -459,7 +451,7 @@ function Watch-Boot($it) {
                 if ($r.upAt) {
                     if ($it.ontReadyAt -and $m -eq $p) { TL $it "$($MNAME[$m]) link down again after the ONT was up → next power cycle"; foreach ($kk in @($probes.Keys)) { $null = Receive-PingSeries $probes[$kk] }; $it.bootDoneAt = $now; return $now }
                     if ($it.ontReadyAt) { $r.flaps++ }
-                    if ($m -eq $p) { $it.cuts += $now; $it.lastCutAt = $now; $it.markerAt = 0; TL $it "power cut #$($it.cuts.Count) ($($MNAME[$m]) link down again)" }
+                    if ($m -eq $p) { $it.cuts += $now; $it.lastCutAt = $now; TL $it "power cut #$($it.cuts.Count) ($($MNAME[$m]) link down again)" }
                     else { TL $it "$($MNAME[$m]) link down" }
                     Reset-Medium $r
                 }
@@ -532,10 +524,11 @@ function Watch-Boot($it) {
             $ncsiOk = $true; foreach ($r in $it.media.Values) { if (-not $r.ncsi4At -or (-not $r.ncsi6At -and -not $Ipv6Optional)) { $ncsiOk = $false } }
             if ($ncsiOk -or $now - $doneSince -gt 20000) { break }
         }
-        if ($it.t0 -and $now - $it.t0 -gt $BootTimeoutSec * 1000L) { TL $it "boot timeout ($BootTimeoutSec s from ONT ON)"; break }
+        if ($now - $it.lastCutAt -gt $BootTimeoutSec * 1000L) { TL $it "boot timeout ($BootTimeoutSec s after the power cut)"; break }
         Pause-Ms 250
     }
     foreach ($k in @($probes.Keys)) { $null = Receive-PingSeries $probes[$k] }
+    Set-T0 $it
     $it.bootDoneAt = NowMs
     0
 }
@@ -563,7 +556,10 @@ function Evaluate($it) {
     $t0 = $it.t0
     foreach ($r in $it.media.Values) {
         $M = $MNAME[$r.medium]; $k = [ordered]@{}
-        $lim = Ternary $it.aborted "before the ONT went down again ($(N (Sec ($it.bootDoneAt - $t0))) s after ONT ON – next power cycle)" "within $BootTimeoutSec s of ONT ON"
+        $lim = if ($it.aborted -and $t0) { "before the ONT went down again ($(N (Sec ($it.bootDoneAt - $t0))) s after ONT ON – next power cycle)" }
+               elseif ($it.aborted) { 'before the ONT went down again (next power cycle)' }
+               elseif ($t0) { "within $BootTimeoutSec s of the power cut (ONT was detected ON at +$(N (Sec ($t0 - $it.lastCutAt))) s)" }
+               else { "within $BootTimeoutSec s of the power cut – the ONT was never detected ON" }
         $k.LINK = Ternary $r.upAt 'PASS' 'FAIL'
         $k.IPV4 = Ternary (-not $r.upAt) 'NR' (Ternary $r.v4At 'PASS' 'FAIL')
         $k.IPV6 = Ternary (-not $r.upAt) 'NR' (Ternary $r.v6At 'PASS' (Ternary $Ipv6Optional 'WARN' 'FAIL'))
@@ -757,6 +753,10 @@ function ReportHtml($run) {
     A '<h2>Timing after ONT power-ON (seconds)</h2><table><tr><th>KPI</th>'
     foreach ($m in $ms) { A "<th>$($MNAME[$m]) min</th><th>avg</th><th>max</th><th>n</th>" }
     A '</tr>'
+    $off = @($its | ForEach-Object { Sec (Rel $_.t0 $_.lossAt) })
+    $line = "<tr><td>Power loss → ONT detected ON (OFF time + boot to link)</td>"
+    foreach ($m in $ms) { $s = Stat3 $off; $line += "<td class='n'>$($s[0])</td><td class='n'>$($s[1])</td><td class='n'>$($s[2])</td><td class='n'>$($s[3])</td>" }
+    A "$line</tr>"
     $rows = @(@('Link up / Wi-Fi associated', 'upAt', 't0'), @('IPv4 address', 'v4At', 't0'), @('IPv4 after link up', 'v4At', 'link'), @('Global IPv6 address', 'v6At', 't0'), @('IPv6 after link up', 'v6At', 'link'),
         @('ONT LAN IP replies to ping', 'gwReplyAt', 't0'), @("Internet IPv4 ($Ipv4Target first reply)", 'inet4At', 't0'), @("Internet IPv6 ($Ipv6Target first reply)", 'inet6At', 't0'),
         @('Windows NCSI: IPv4 Internet', 'ncsi4At', 't0'), @('Windows NCSI: IPv6 Internet', 'ncsi6At', 't0'))
@@ -777,7 +777,7 @@ function ReportHtml($run) {
     }
     A "$line</tr></table>"
     $kern = @($its | Where-Object { $_.ontBootAt } | ForEach-Object { Sec (Rel $_.ontBootAt $_.t0) })
-    A "<div class='small'>T0 = ONT power-ON: $(HtmlEnc $run.t0Method).$(if ($kern.Count) { " ONT kernel start (from ONT uptime over CLI) was $((Stat3 $kern)[1]) s after T0 on average." })</div>"
+    A "<div class='small'>T0 = ONT ON: $(HtmlEnc $run.t0Method).$(if ($kern.Count) { " ONT kernel start (from ONT uptime over CLI) was $((Stat3 $kern)[1]) s after T0 on average." })</div>"
 
     $lab = @($its | ForEach-Object { $_.index })
     A '<h2>Charts</h2>'
@@ -817,7 +817,7 @@ function ReportHtml($run) {
     A '<h2>Setup and agenda</h2><table class="kv">'
     foreach ($kv in @(@('Laptop', "$($run.deviceName) · $($run.deviceModel) · $($run.os)"), @('Ethernet adapter', $run.ethDesc), @('Wi-Fi adapter', $run.wifiDesc), @('ONT', "$($run.ont.model) $($run.ont.firmware) $($run.ont.serial) · LAN IP $($run.ontIp)"),
             @('ONT power', 'External PDU / APC power script (flow chart: ON X s → cut → 2 s → ON … → final power-ON → boot-up). Not controlled by this script; no ONT SSH / GUI login.'),
-            @('ONT power-ON (T0)', $run.t0Method), @('ONT access', $run.ontAccess), @('Configuration', $run.configText), @('Tester', $run.tester), @('Tool', "ONT_Bootup_Test.ps1 v$ScriptVersion"))) { A "<tr><td>$($kv[0])</td><td>$(HtmlEnc $kv[1])</td></tr>" }
+            @('ONT ON (T0)', $run.t0Method), @('ONT access', $run.ontAccess), @('Configuration', $run.configText), @('Tester', $run.tester), @('Tool', "ONT_Bootup_Test.ps1 v$ScriptVersion"))) { A "<tr><td>$($kv[0])</td><td>$(HtmlEnc $kv[1])</td></tr>" }
     A '</table><ol>'
     A '<li>Wait for the ONT power loss (Ethernet link down; Wi-Fi loss). Further cuts in the same cycle are counted.</li>'
     A '<li>From ONT power-ON: per medium, time to link-up / Wi-Fi association, IPv4 (DHCP – APIPA does not count), global IPv6 (SLAAC / DHCPv6), ONT LAN reply, Internet IPv4 / IPv6 (first ping reply) and Windows NCSI Internet.</li>'
@@ -870,7 +870,7 @@ function Demo-Run {
     $its = @()
     for ($i = 1; $i -le 10; $i++) {
         $it = New-Iteration $i
-        $it.lossAt = $t; $it.cuts = @($t, ($t + 9000)); $it.lastCutAt = $t + 9000; $it.t0 = $t + 11000 + 4000; $it.markerAt = $it.t0; $it.t0Source = 'marker file from the power script (exact)'
+        $it.lossAt = $t; $it.cuts = @($t, ($t + 9000)); $it.lastCutAt = $t + 9000; $it.t0 = $t + 11000 + 4000
         $t0 = $it.t0; $j = { param($a, $b) $rnd.Next($a, $b) }
         $e = $it.media['ETH']; $w = $it.media['WIFI']
         $e.upAt = $t0 + (& $j 36000 41000); $e.speedMbps = 1000
@@ -900,6 +900,7 @@ function Demo-Run {
         if ($i -eq 9) { $w.ping6 = & { $recs = @(); for ($k = 0; $k -lt 10; $k++) { $recs += [pscustomobject]@{ seq = $k + 1; t0 = $t0 + 200000 + $k * 1000; t1 = 0; text = $(if ($k % 4 -ne 3) { "Reply from 2001:4860:4860::8888: time=$(18 + $k)ms" } else { 'Request timed out.' }) } }; PingStats '2001:4860:4860::8888' $w.v6 $recs } }
         foreach ($r in @($e, $w)) { foreach ($pp in @($r.ping4, $r.ping6)) { if ($pp) { $pp.reason = PingReason $pp $(Ternary ($pp.target -match ':') 'IPv6' 'IPv4') $MNAME[$r.medium] } } }
         $it.timeline = @([pscustomobject]@{ t = $it.lossAt; event = 'ONT power loss – Ethernet link down' }, [pscustomobject]@{ t = $it.lastCutAt; event = 'power cut #2' }, [pscustomobject]@{ t = $e.upAt; event = 'Ethernet link up 1000 Mbps' }, [pscustomobject]@{ t = $e.v4At; event = 'Ethernet IPv4 192.168.1.23' })
+        Set-T0 $it
         Evaluate $it
         $it.endedAt = $t0 + 230000; $its += $it
         $t = $t0 + 330000
@@ -909,12 +910,12 @@ function Demo-Run {
         ethDesc = 'Ethernet · Intel(R) Ethernet Connection I219-LM · 3c:22:fb:aa:bb:01'; wifiDesc = 'Wi-Fi · Intel(R) Wi-Fi 6E AX211 160MHz · 3c:22:fb:aa:bb:02'; ontIp = '192.168.1.1'
         ont = [ordered]@{ model = $(Ternary $OntModel $OntModel 'gnx46 (demo)'); firmware = $(Ternary $OntFirmware $OntFirmware 'demo-fw'); serial = $OntSerial }
         ontAccess = 'off'; tester = 'Pritam'; startedAt = $its[0].lossAt - 5000; endedAt = $its[-1].endedAt; stoppedReason = 'Completed'
-        t0Method = 'marker file written by the power script at the final power-ON (exact)'; configText = (ConfigText); iterations = $its
+        t0Method = 'first link-up seen by the laptop after the power cut (Ethernet link or Wi-Fi association) = ONT detected ON'; configText = (ConfigText); iterations = $its
     }
 }
 
 function ConfigText {
-    "$(Ternary $Iterations $Iterations '?') boot-ups · boot timeout $BootTimeoutSec s · off gap $OffGapSec s · settle $SettleSec s · ping $PingCount × v4 $Ipv4Target + v6 $Ipv6Target, gap $PingIntervalMs ms, timeout $PingTimeoutMs ms$(if ($PacketSize) { ", $PacketSize B" })$(Ternary $Ipv6Optional ' · IPv6 optional' '')$(Ternary $WifiKick ' · Wi-Fi kick' '')"
+    "$(Ternary $Iterations $Iterations '?') boot-ups · boot timeout $BootTimeoutSec s · settle $SettleSec s · ping $PingCount × v4 $Ipv4Target + v6 $Ipv6Target, gap $PingIntervalMs ms, timeout $PingTimeoutMs ms$(if ($PacketSize) { ", $PacketSize B" })$(Ternary $Ipv6Optional ' · IPv6 optional' '')$(Ternary $WifiKick ' · Wi-Fi kick' '')"
 }
 
 # ===================================================================================== main
@@ -957,8 +958,6 @@ if ($interactive -and $script:Med.ContainsKey('WIFI') -and $script:Med.ContainsK
 if ($interactive) {
     $OntIp = Ask 'ONT LAN IP' $OntIp
     $Ipv6Optional = ((Ask 'Is IPv6 mandatory? y/n' 'y') -match '^[nN]')
-    $mk = Ask 'Power-ON marker file written by the power script (Enter = none)' ''
-    if ($mk) { $PowerOnMarker = $mk }
     $OntModel = Ask 'ONT model' $OntModel; $OntFirmware = Ask 'ONT firmware' $OntFirmware; $OntSerial = Ask 'ONT serial (optional)' $OntSerial
     $Tester = Ask 'Tester' $Tester
 }
@@ -979,7 +978,7 @@ $run = [pscustomobject][ordered]@{
     wifiDesc = $(if ($script:Med.ContainsKey('WIFI')) { "$($script:Med.WIFI.name) · $($script:Med.WIFI.desc) · $($script:Med.WIFI.mac)" } else { 'not used' })
     ontIp = $OntIp; ont = [ordered]@{ model = $OntModel; firmware = $OntFirmware; serial = $OntSerial }
     ontAccess = 'off (no ONT SSH / GUI login in this test)'; tester = $Tester; startedAt = (NowMs); endedAt = 0; stoppedReason = ''
-    t0Method = $(Ternary $PowerOnMarker "marker file $PowerOnMarker written by the power script at the final power-ON (exact); fallback: last power cut seen + $OffGapSec s" "last power cut seen by the laptop + $OffGapSec s (estimate – add -PowerOnMarker for the exact time)")
+    t0Method = 'first link-up seen by the laptop after the power cut (Ethernet link or Wi-Fi association) = ONT detected ON'
     configText = (ConfigText); iterations = @()
 }
 $dir = Join-Path $OutDir ("{0}_{1}" -f ($DeviceName -replace '[^A-Za-z0-9]+', '-'), $runId)
@@ -1024,7 +1023,7 @@ try {
         }
         $it.endedAt = NowMs
         [void]$its.Add($it)
-        Say ("      cuts {0} · T0 {1} ({2}){3}" -f $it.cuts.Count, (FmtT $it.t0), $(Ternary $it.markerAt 'marker' 'estimate'), $(if ($it.ontBootAt) { " · ONT kernel +$(N (Sec (Rel $it.ontBootAt $it.t0))) s" })) 'DarkGray'
+        Say ("      cuts {0} · ONT detected ON {1} ({2}, {3} s after the power loss){4}" -f $it.cuts.Count, (FmtT $it.t0), $it.t0Source, (N (Sec (Rel $it.t0 $it.lossAt))), $(if ($it.ontBootAt) { " · ONT kernel +$(N (Sec (Rel $it.ontBootAt $it.t0))) s" })) 'DarkGray'
         foreach ($r in $it.media.Values) {
             $t0 = $it.t0
             $s = "link $(N (Sec (Rel $r.upAt $t0)))s · v4 $(N (Sec (Rel $r.v4At $t0)))s · v6 $(N (Sec (Rel $r.v6At $t0)))s · inet4 $(N (Sec (Rel $r.inet4At $t0)))s · inet6 $(N (Sec (Rel $r.inet6At $t0)))s" +

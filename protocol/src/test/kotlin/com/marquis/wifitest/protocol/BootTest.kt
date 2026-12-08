@@ -13,8 +13,8 @@ class BootTest {
         val cfg = BootConfig(iterations = 4)
         val its = (1..4).map { i ->
             val loss = 1_700_000_000_000L + i * 400_000L
-            val t0 = loss + 2000
-            val up = t0 + 70_000 + i * 1000
+            val up = loss + 72_000 + i * 1000
+            val t0 = if (i == 4) 0L else up                       // T0 = the phone detects the ONT ON (Wi-Fi associated)
             val m = when (i) {
                 3 -> BootMedium(adapter = "wlan0 (Android Wi-Fi)", mac = "AA:BB", upAt = up, v4At = up + 2500, v4 = "192.168.1.20", gw4 = "192.168.1.1", gwReplyAt = up + 2800,
                     inet4At = up + 9000, ncsi4At = up + 11000, ssid = "GNX", band = "5 GHz", channel = 40, rssi = -48, ping4 = ps(10, 10, 12.0, "8.8.8.8"))   // no IPv6
@@ -25,7 +25,7 @@ class BootTest {
                     speedMbps = 866, ping4 = ps(10, if (i == 2) 8 else 10, 12.0, "8.8.8.8"), ping6 = ps(10, 10, 15.0, "2001:4860:4860::8888"))
             }
             val p4 = m.ping4?.let { it.copy(reason = Boot.pingReason(it, "IPv4", "Wi-Fi")) }
-            Boot.evaluate(BootIteration(i, loss, listOf(loss), t0, "last Wi-Fi loss + 2 s (estimate)", m.v4At, 0, t0 + 200_000, "",
+            Boot.evaluate(BootIteration(i, loss, listOf(loss), t0, if (t0 > 0) "Wi-Fi associated (ONT detected ON)" else "ONT not detected ON", m.v4At, 0, loss + 200_000, "",
                 listOf(m.copy(ping4 = p4)), listOf(BootEvent(loss, "ONT power loss – Wi-Fi lost"), BootEvent(up, "Wi-Fi connected"))), cfg, "192.168.1.1")
         }
         return BootRun("BOOT-TEST", "OnePlus CPH2609", "OnePlus CPH2609", "Android 15 (API 35)", "wlan0 (Android Wi-Fi) · AA:BB", "192.168.1.1", "gnx46", "fw1",
@@ -38,7 +38,7 @@ class BootTest {
         assertTrue(m[0].passed)
         assertTrue(m[1].passed); assertTrue(m[1].warnings.joinToString(), m[1].warnings.any { it.contains("packet loss 20") })
         assertEquals("IPV6", m[2].failStage); assertEquals("NR", m[2].kpi["INET6"]); assertEquals("NR", m[2].kpi["PING6"])
-        assertEquals("LINK", m[3].failStage); assertTrue(m[3].reason.startsWith("Wi-Fi did not reconnect"))
+        assertEquals("LINK", m[3].failStage); assertTrue(m[3].reason, m[3].reason.endsWith("the ONT was never detected ON (SSID not back / auto-connect)"))
         assertEquals("NR", m[3].kpi["IPV4"])
         val c = Boot.count(r, "WIFI", "IPV6"); assertEquals(2, c.pass); assertEquals(1, c.fail); assertEquals(1, c.nr)
         assertFalse(r.iterations[3].passed)
@@ -56,8 +56,8 @@ class BootTest {
         assertEquals(4, data.size)
         data.forEach { assertEquals(75, it.size) }
         val d = Boot.HEADERS.zip(data[0]).toMap()
-        assertEquals("PASS", d["Result"]); assertEquals("71.0", d["Link up (s)"]); assertEquals("73.5", d["IPv4 (s from ONT ON)"]); assertEquals("2.5", d["IPv4 (s after link up)"])
-        assertEquals("80.0", d["Internet IPv4 (s)"]); assertEquals("10", d["Ping4 recv"]); assertEquals("Yes", d["IPv6 obtained"])
+        assertEquals("PASS", d["Result"]); assertEquals("0.0", d["Link up (s)"]); assertEquals("2.5", d["IPv4 (s from ONT ON)"]); assertEquals("2.5", d["IPv4 (s after link up)"])
+        assertEquals("9.0", d["Internet IPv4 (s)"]); assertEquals("Wi-Fi associated (ONT detected ON)", d["T0 source"]); assertEquals("10", d["Ping4 recv"]); assertEquals("Yes", d["IPv6 obtained"])
         assertTrue(d["Timeline"]!!.contains("Wi-Fi connected"))
         val pdf = BootReport.build(r)
         assertTrue(pdf.size > 3000)

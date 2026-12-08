@@ -82,7 +82,7 @@ fun BootScreen(vm: AppViewModel, onBack: () -> Unit) {
                     listOf(
                         "1. Phone on the ONT Wi-Fi (laptop on Ethernet runs Run_Test4.bat at the same time).",
                         "2. Start here, then power the ONT OFF / run the PDU power script – the app never touches the ONT power and never logs in to the ONT.",
-                        "3. Every boot: Wi-Fi association, IPv4 + IPv6 from the ONT, ONT LAN reply, Internet IPv4 / IPv6 time, Android validation, then ${cfg.pingCount} pings to ${cfg.ipv4Target} and ${cfg.pingCount} to ${cfg.ipv6Target} (${cfg.pingIntervalMs} ms gap).",
+                        "3. ONT ON = the moment the phone rejoins the ONT Wi-Fi (T0). From T0: IPv4 + IPv6 from the ONT, ONT LAN reply, Internet IPv4 / IPv6 time, Android validation, then ${cfg.pingCount} pings to ${cfg.ipv4Target} and ${cfg.pingCount} to ${cfg.ipv6Target} (${cfg.pingIntervalMs} ms gap).",
                         "4. After the last iteration: CSV (same columns as the laptop) + PDF in Downloads/ONT_Heatmaps.",
                     ).forEach { Text(it, fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp)) }
                     Text("Now: ${if (brief.connected) "${brief.ssid} · ${brief.band} ch${brief.channel} · ${brief.rssi} dBm · ${brief.ipv4} · gw ${brief.gateway}" else "Wi-Fi not connected (ONT off?)"}",
@@ -101,7 +101,6 @@ fun BootScreen(vm: AppViewModel, onBack: () -> Unit) {
                         IntField("Ping gap (ms)", cfg.pingIntervalMs, Modifier.weight(1f), !ui.running) { cfg = cfg.copy(pingIntervalMs = it.coerceIn(200, 5000)) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        IntField("Power-OFF gap (s)", cfg.offGapSec, Modifier.weight(1f), !ui.running) { cfg = cfg.copy(offGapSec = it.coerceIn(0, 60)) }
                         IntField("Settle before ping (s)", cfg.settleSec, Modifier.weight(1f), !ui.running) { cfg = cfg.copy(settleSec = it.coerceIn(0, 120)) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
