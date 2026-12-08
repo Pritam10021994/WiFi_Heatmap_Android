@@ -59,6 +59,7 @@ object Routes {
     const val SETTINGS = "settings"
     const val CD = "cd"
     const val UX = "ux"
+    const val BOOT = "boot"
 }
 
 class MainActivity : ComponentActivity() {
@@ -146,6 +147,7 @@ private fun AppRoot(vm: AppViewModel) {
                     onRadio = { nav.navigate(Routes.RADIO) },
                     onConnDisc = { nav.navigate(Routes.CD) },
                     onSteering = { nav.navigate(Routes.UX) },
+                    onBootup = { nav.navigate(Routes.BOOT) },
                     onSettings = { nav.navigate(Routes.SETTINGS) },
                     onLogout = {
                         vm.logout()
@@ -175,6 +177,7 @@ private fun AppRoot(vm: AppViewModel) {
             composable(Routes.RADIO) { RadioScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.SETTINGS) { SettingsScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.CD) { CdScreen(vm, onBack = { nav.popBackStack() }) }
+            composable(Routes.BOOT) { com.marquis.wifiheatmap.ui.screens.BootScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.UX) { com.marquis.wifiheatmap.ui.screens.UxScreen(vm, onBack = { nav.popBackStack() }) }
         }
 

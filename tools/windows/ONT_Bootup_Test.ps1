@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
     Test Case 4 for a Windows laptop: ONT boot-up cycle – LAN IP allocation, Internet-up time and ping on
-    BOTH LAN media (Ethernet + Wi-Fi), plus the ONT's own view of its clients (Telnet/SSH CLI and web GUI).
+    the laptop's LAN media (Ethernet, and the laptop Wi-Fi if it is on the ONT too). No ONT SSH / Telnet / GUI login.
+    The Android Wi-Fi client is measured by the ONT WiFi Heatmap app (Test Case 4 tile) with the same CSV columns.
 
 .DESCRIPTION
     The ONT power is NOT controlled by this script – your PDU / APC power script does that (power cuts,
@@ -17,20 +18,16 @@
                                           ping targets) and Windows NCSI Internet status for IPv4 / IPv6.
       4. Ping                           – 10 x IPv4 (8.8.8.8) and 10 x IPv6 (2001:4860:4860::8888), 1000 ms
                                           gap, on each medium from its own source address, all in parallel.
-      5. ONT view (optional)            – PuTTY-style auto-login over Telnet / SSH (plink) and web-GUI login:
-                                          connected clients per LAN port / Wi-Fi band, port / client speed,
-                                          client IP and allocation time, ONT uptime. Commands, pages and
-                                          parsers come from ont_profile.json (read-only commands only).
-      6. Failure root cause             – stage + reason + lower-layer cause from the Windows event logs.
-    Outputs (results\<PC>_<RunId>\): per-iteration CSV (one row per medium), ONT clients CSV, HTML + PDF
-    report with charts, raw ONT outputs, lower-layer .log, run JSON.
+      5. Failure root cause             – stage + reason + lower-layer cause from the Windows event logs.
+    Outputs (results\<PC>_<RunId>\): per-iteration CSV (one row per medium), HTML + PDF report with charts,
+    lower-layer .log, run JSON.
 
     Run as Administrator (event logs / NCSI). Easiest: double-click Run_Test4.bat and answer the questions.
 
 .EXAMPLE
-    .\ONT_Bootup_Test.ps1                                         # interactive – asks iterations first
+    .\ONT_Bootup_Test.ps1                                         # interactive – asks iterations first (Enter = 10)
 .EXAMPLE
-    .\ONT_Bootup_Test.ps1 -Iterations 10 -OntCli telnet -OntUser admin -OntGui -OntModel gnx46
+    .\ONT_Bootup_Test.ps1 -Iterations 10 -WifiAdapter none -OntModel gnx46     # Ethernet only
 .EXAMPLE
     .\ONT_Bootup_Test.ps1 -Iterations 250 -PowerOnMarker C:\pdu\ont_on.txt
 .EXAMPLE
@@ -38,7 +35,7 @@
 #>
 [CmdletBinding()]
 param(
-    [int]$Iterations = 0,                  # ONT boot-ups to capture (asked first when not given)
+    [int]$Iterations = 0,                  # ONT boot-ups to capture (asked first when not given; Enter = 10)
     # ---------------- media
     [string]$EthAdapter = '',              # Ethernet adapter name (auto); 'none' = skip Ethernet
     [string]$WifiAdapter = '',             # Wi-Fi adapter name (auto);   'none' = skip Wi-Fi
@@ -59,19 +56,6 @@ param(
     [int]$PingTimeoutMs = 1000,
     [int]$PacketSize = 0,                  # 0 = ping.exe default (32 B)
     [string]$PingExe = 'ping.exe',
-    # ---------------- ONT access (part 4)
-    [ValidateSet('none', 'telnet', 'ssh')][string]$OntCli = 'none',
-    [int]$CliPort = 0,                     # 0 = 23 / 22
-    [switch]$OntGui,
-    [ValidateSet('http', 'https')][string]$GuiScheme = 'http',
-    [int]$GuiPort = 0,
-    [string]$OntUser = '',
-    [string]$OntPassword = '',             # prompted (hidden) when empty and CLI/GUI is on
-    [string]$GuiUser = '',                 # default = OntUser
-    [string]$GuiPassword = '',             # default = OntPassword
-    [string]$OntProfile = '',              # profile name inside ont_profile.json (default = "active")
-    [string]$ProfileFile = '',             # default = ont_profile.json next to this script
-    [string]$Plink = '',                   # plink.exe path (auto: PuTTY folder / PATH)
     # ---------------- details / outputs
     [string]$OntModel = '',
     [string]$OntFirmware = '',
@@ -90,7 +74,6 @@ $INV = [Globalization.CultureInfo]::InvariantCulture
 $ScriptVersion = '1.0.0'
 $IsWin = ($env:OS -eq 'Windows_NT')
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'results' }
-if (-not $ProfileFile) { $ProfileFile = Join-Path $PSScriptRoot 'ont_profile.json' }
 
 # ===================================================================================== basics
 function NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -324,426 +307,6 @@ function PingReason($s, [string]$fam, [string]$medium) {
     if ($err -match 'EHOSTUNREACH') { return "$fam host unreachable on $medium – ICMP unreachable from the ONT / upstream" }
     if ($s.received -eq 0) { return "No $fam ping replies from $($s.target) on $medium – ONT WAN / NAT / firewall or upstream" }
     "$fam packet loss $($s.lossPct)% ($($s.received)/$($s.sent)) on $medium"
-}
-
-# ===================================================================================== ONT access (part 4) – profile
-$DEFAULT_PROFILE = @'
-{
-  "active": "generic-linux",
-  "profiles": {
-    "generic-linux": {
-      "description": "Busybox / Linux ONT shell (most Broadcom / Realtek / Econet based ONTs). Unknown commands just print 'not found'.",
-      "cli": {
-        "postLogin": [],
-        "commands": [
-          "cat /proc/uptime",
-          "date +%s",
-          "cat /proc/net/arp",
-          "ip -6 neigh show",
-          "cat /tmp/dhcp.leases /var/dhcp.leases /var/lib/misc/dnsmasq.leases /tmp/dnsmasq.leases 2>/dev/null",
-          "dumpleases 2>/dev/null",
-          "brctl showmacs br0 2>/dev/null",
-          "brctl showstp br0 2>/dev/null | grep -E '^[a-z].* \\([0-9]+\\)$'",
-          "for i in /sys/class/net/*; do echo \"PORT ${i##*/} speed=$(cat $i/speed 2>/dev/null) state=$(cat $i/operstate 2>/dev/null)\"; done",
-          "for w in wl0 wl1 wl0.1 wl1.1; do echo \"== $w\"; wl -i $w assoclist 2>/dev/null; done",
-          "for w in wlan0 wlan1 ath0 ath1; do echo \"== $w\"; iw dev $w station dump 2>/dev/null; done"
-        ]
-      },
-      "gui": {
-        "loginPage": "/",
-        "loginUrl": "",
-        "loginBody": "",
-        "passwordEncoding": "plain",
-        "tokenRegex": "",
-        "successRegex": "",
-        "pages": [],
-        "logoutUrl": ""
-      },
-      "portMap": { "eth0": "LAN1", "eth1": "LAN2", "eth2": "LAN3", "eth3": "LAN4", "wl0": "Wi-Fi 5 GHz", "wl1": "Wi-Fi 2.4 GHz", "wlan0": "Wi-Fi 2.4 GHz", "wlan1": "Wi-Fi 5 GHz" }
-    },
-    "custom": {
-      "description": "Fill in for your ONT: CLI commands that list LAN hosts / DHCP leases / Wi-Fi stations / LAN port status, and the GUI pages that show the same.",
-      "cli": { "postLogin": [ { "send": "", "expect": "" } ], "commands": [] },
-      "gui": { "loginPage": "/", "loginUrl": "", "loginBody": "", "passwordEncoding": "plain", "tokenRegex": "", "successRegex": "", "pages": [], "logoutUrl": "" },
-      "portMap": {}
-    }
-  }
-}
-'@
-
-function Load-OntProfile {
-    $txt = $DEFAULT_PROFILE
-    if (Test-Path -LiteralPath $ProfileFile) { $txt = [IO.File]::ReadAllText($ProfileFile) }
-    $all = $txt | ConvertFrom-Json
-    $name = Ternary $OntProfile $OntProfile $all.active
-    $p = $all.profiles.$name
-    if (-not $p) { throw "ONT profile '$name' not found in $ProfileFile" }
-    $p | Add-Member -NotePropertyName name -NotePropertyValue $name -Force
-    $p
-}
-
-# Read-only guard: the boot test must never change or reboot the ONT.
-$UNSAFE_CMD = '(?i)^\s*(reboot|reset|restore|factory|erase|rm\s|mtd|flash|format|shutdown|poweroff|halt|passwd|kill|killall|ifdown|ifconfig\s+\S+\s+down|set\s|del\s|delete|write|save|commit|nvram\s+(set|commit|unset)|uci\s+(set|commit|delete)|config\s)'
-function Test-SafeCommand([string]$c) { -not ($c -match $UNSAFE_CMD) }
-
-# ===================================================================================== Telnet client (PuTTY-like auto-login, IAC negotiation, --More-- paging)
-function TelnetFilter([byte[]]$buf, [int]$n, $stream) {
-    $sb = New-Object Text.StringBuilder; $reply = New-Object Collections.Generic.List[byte]
-    $i = 0
-    while ($i -lt $n) {
-        $b = $buf[$i]
-        if ($b -eq 255 -and $i + 1 -lt $n) {
-            $cmd = $buf[$i + 1]
-            if ($cmd -ge 251 -and $cmd -le 254 -and $i + 2 -lt $n) {
-                $opt = $buf[$i + 2]
-                switch ($cmd) {
-                    253 { $reply.AddRange([byte[]]@(255, 252, $opt)) }                                                      # DO   → WONT
-                    251 { if ($opt -eq 1 -or $opt -eq 3) { $reply.AddRange([byte[]]@(255, 253, $opt)) } else { $reply.AddRange([byte[]]@(255, 254, $opt)) } }  # WILL → DO echo/SGA, else DONT
-                }
-                $i += 3; continue
-            }
-            if ($cmd -eq 250) { $j = $i + 2; while ($j + 1 -lt $n -and -not ($buf[$j] -eq 255 -and $buf[$j + 1] -eq 240)) { $j++ }; $i = $j + 2; continue }
-            if ($cmd -eq 255) { [void]$sb.Append([char]255); $i += 2; continue }
-            $i += 2; continue
-        }
-        if ($b -ne 0) { [void]$sb.Append([char]$b) }
-        $i++
-    }
-    if ($reply.Count -and $stream) { try { $stream.Write($reply.ToArray(), 0, $reply.Count); $stream.Flush() } catch { } }
-    $sb.ToString()
-}
-
-function Telnet-Read($t, [int]$waitMs) {
-    $end = (NowMs) + $waitMs; $sb = New-Object Text.StringBuilder
-    $buf = New-Object byte[] 8192
-    while ((NowMs) -lt $end) {
-        if ($t.stream.DataAvailable) {
-            $n = $t.stream.Read($buf, 0, $buf.Length)
-            if ($n -le 0) { $t.closed = $true; break }
-            [void]$sb.Append((TelnetFilter $buf $n $t.stream))
-        } else {
-            if ($sb.Length -gt 0) { break }
-            Start-Sleep -Milliseconds 40
-        }
-    }
-    $sb.ToString()
-}
-
-function Telnet-Expect($t, [string]$regex, [int]$timeoutMs) {
-    $end = (NowMs) + $timeoutMs; $acc = ''
-    while ((NowMs) -lt $end -and -not $t.closed) {
-        $chunk = Telnet-Read $t 300
-        if ($chunk) {
-            $acc += $chunk
-            if ($chunk -match '(?i)--\s*more\s*--|press any key|<space>') { Telnet-Send $t ' ' $false }
-            if ($acc -match $regex) { return @{ ok = $true; text = $acc } }
-        }
-    }
-    @{ ok = $false; text = $acc }
-}
-
-function Telnet-Send($t, [string]$s, [bool]$newline = $true) {
-    $b = [Text.Encoding]::ASCII.GetBytes($s + $(if ($newline) { "`r`n" } else { '' }))
-    $t.stream.Write($b, 0, $b.Length); $t.stream.Flush()
-}
-
-$PROMPT_RX = '(?m)[\w@:/~\.\-\[\]\(\) ]{0,60}[>#\$%]\s*$'
-function Invoke-TelnetSession([string]$hostName, [int]$port, [string]$user, [string]$pass, $profile, [string[]]$commands) {
-    $log = New-Object Text.StringBuilder
-    $res = @{ ok = $false; text = ''; error = ''; prompt = '' }
-    $c = New-Object Net.Sockets.TcpClient
-    try {
-        $iar = $c.BeginConnect($hostName, $port, $null, $null)
-        if (-not $iar.AsyncWaitHandle.WaitOne(6000)) { throw "telnet $($hostName):$port – connect timeout" }
-        $c.EndConnect($iar)
-        $t = @{ stream = $c.GetStream(); closed = $false }
-        $first = Telnet-Expect $t '(?i)(login|user\s*name|username|user)\s*:\s*$|password\s*:\s*$|[>#\$%]\s*$' 10000
-        [void]$log.Append($first.text)
-        if (-not $first.ok) { throw 'no login prompt from the ONT within 10 s' }
-        if ($first.text -match '(?i)(login|user\s*name|username|user)\s*:\s*$') {
-            Telnet-Send $t $user
-            $pw = Telnet-Expect $t '(?i)password\s*:\s*$' 8000; [void]$log.Append($pw.text)
-            if (-not $pw.ok) { throw 'no password prompt after the user name' }
-            Telnet-Send $t $pass
-        } elseif ($first.text -match '(?i)password\s*:\s*$') { Telnet-Send $t $pass }
-        $sh = Telnet-Expect $t ('(?i)(incorrect|invalid|fail|denied|error)[^\r\n]*$|(?i)(login|user\s*name|username)\s*:\s*$|' + $PROMPT_RX) 10000
-        [void]$log.Append(($sh.text -replace [regex]::Escape($pass), '********'))
-        if (-not $sh.ok) { throw 'no shell prompt after login' }
-        if ($sh.text -match '(?i)(incorrect|invalid|failed|denied)' -or $sh.text -match '(?i)(login|user\s*name|username)\s*:\s*$') { throw 'ONT rejected the user name / password' }
-        foreach ($st in @($profile.cli.postLogin)) {
-            if (-not $st -or -not $st.send) { continue }
-            if (-not (Test-SafeCommand $st.send)) { [void]$log.Append("`r`n[skipped unsafe postLogin '$($st.send)']`r`n"); continue }
-            Telnet-Send $t $st.send
-            $want = $(if ($st.expect) { [string]$st.expect } else { $PROMPT_RX })
-            $x = Telnet-Expect $t ('(?i)password\s*:\s*$|' + $want) 8000; [void]$log.Append($x.text)
-            if ($x.ok -and $x.text -match '(?i)password\s*:\s*$' -and $pass) { Telnet-Send $t $(if ($st.password) { [string]$st.password } else { $pass }); $x = Telnet-Expect $t $want 8000; [void]$log.Append($x.text) }
-        }
-        $lastText = $sh.text
-        foreach ($x in @($log.ToString())) { $lastText = $x }
-        Telnet-Send $t ''
-        $pr = Telnet-Expect $t $PROMPT_RX 2500
-        if ($pr.ok) { $lastText = $pr.text }
-        $promptLine = (($lastText -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 1)
-        $promptLine = Ternary ($promptLine -and $promptLine.Trim() -match '[>#\$%]$' -and $promptLine.Trim().Length -le 60) $promptLine.Trim() ''
-        $res.prompt = $promptLine
-        $pRx = Ternary $promptLine ('(?m)' + [regex]::Escape($promptLine) + '\s*$') $PROMPT_RX
-        foreach ($cmd in $commands) {
-            if (-not (Test-SafeCommand $cmd)) { [void]$log.Append("`r`n### $cmd`r`n[skipped – not a read-only command]`r`n"); continue }
-            [void]$log.Append("`r`n### $cmd`r`n")
-            Telnet-Send $t $cmd
-            $o = Telnet-Expect $t $pRx 20000
-            $body = $o.text
-            $lines = @($body -split "`r?`n")
-            if ($lines.Count -and $lines[0].Trim().EndsWith($cmd.Trim())) { $lines = $lines[1..($lines.Count - 1)] }    # drop the echo
-            [void]$log.Append(($lines -join "`r`n"))
-            if (-not $o.ok) { [void]$log.Append("`r`n[no prompt after 20 s]") }
-        }
-        try { Telnet-Send $t 'exit' } catch { }
-        $res.ok = $true
-    } catch { $res.error = $_.Exception.Message; [void]$log.Append("`r`n[ERROR] $($res.error)") }
-    finally { try { $c.Close() } catch { } }
-    $res.text = $log.ToString()
-    $res
-}
-
-# ===================================================================================== SSH via plink (PuTTY command line)
-function Find-Plink {
-    if ($Plink) { return $Plink }
-    foreach ($p in @("$env:ProgramFiles\PuTTY\plink.exe", "${env:ProgramFiles(x86)}\PuTTY\plink.exe", (Join-Path $PSScriptRoot 'plink.exe'))) { if ($p -and (Test-Path $p)) { return $p } }
-    $c = Get-Command plink.exe -ErrorAction SilentlyContinue; if ($c) { return $c.Source }
-    ''
-}
-
-function Run-Proc([string]$exe, [string]$argLine, [string]$stdin, [int]$timeoutMs) {
-    $psi = New-Object Diagnostics.ProcessStartInfo $exe, $argLine
-    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-    $p = [Diagnostics.Process]::Start($psi)
-    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
-    if ($stdin) { $p.StandardInput.Write($stdin) }
-    $p.StandardInput.Close()
-    if (-not $p.WaitForExit($timeoutMs)) { try { $p.Kill() } catch { } }
-    @{ out = $so.Result; err = $se.Result; code = $(try { $p.ExitCode } catch { -1 }) }
-}
-
-function Invoke-SshSession([string]$hostName, [int]$port, [string]$user, [string]$pass, $profile, [string[]]$commands) {
-    $res = @{ ok = $false; text = ''; error = '' }
-    $pl = Find-Plink
-    if (-not $pl) { $res.error = 'plink.exe not found – install PuTTY or pass -Plink <path>'; $res.text = "[ERROR] $($res.error)"; return $res }
-    $safe = @($commands | Where-Object { Test-SafeCommand $_ })
-    $script = ''
-    foreach ($st in @($profile.cli.postLogin)) { if ($st -and $st.send -and (Test-SafeCommand $st.send)) { $script += "$($st.send)`n" } }
-    foreach ($cmd in $safe) { $script += "echo '### $($cmd -replace "'", '')'`n$cmd`n" }
-    $script += "exit`n"
-    $a = "-ssh -P $port -l `"$user`" -pw `"$pass`" $hostName"
-    $r = Run-Proc $pl "-batch $a" $script 60000
-    if (($r.err + $r.out) -match '(?i)host key is not cached|POTENTIAL SECURITY BREACH|Cannot confirm a host key') {
-        # first contact: accept and cache the ONT host key once (PuTTY asks 'Store key in cache?')
-        $null = Run-Proc $pl "$a exit" "y`n" 20000
-        $r = Run-Proc $pl "-batch $a" $script 60000
-    }
-    $res.text = ($r.out + $(if ($r.err) { "`r`n[stderr] " + $r.err } else { '' })) -replace [regex]::Escape($pass), '********'
-    if ($r.err -match '(?i)access denied|authentication failed|password') { $res.error = 'ONT rejected the SSH user name / password' }
-    elseif ($r.code -ne 0 -and -not $r.out) { $res.error = "plink exit $($r.code): $(OneLine $r.err 160)" }
-    else { $res.ok = $true }
-    $res
-}
-
-# ===================================================================================== web GUI login (generic form / profile driven)
-function Enc-Password([string]$p, [string]$how, [string]$token) {
-    switch ($how) {
-        'base64' { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p)) }
-        'md5' { $h = [Security.Cryptography.MD5]::Create() }
-        'sha256' { $h = [Security.Cryptography.SHA256]::Create() }
-        'sha256-token' { $h = [Security.Cryptography.SHA256]::Create(); $p = $token + $p }
-        default { return $p }
-    }
-    (($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($p)) | ForEach-Object { $_.ToString('x2') }) -join '')
-}
-
-function Web([string]$url, [string]$method, $session, [string]$body, [string]$referer) {
-    $a = @{ Uri = $url; Method = $method; WebSession = $session; UseBasicParsing = $true; TimeoutSec = 20; MaximumRedirection = 5; ErrorAction = 'Stop' }
-    if ($body) { $a.Body = $body; $a.ContentType = 'application/x-www-form-urlencoded' }
-    if ($referer) { $a.Headers = @{ Referer = $referer } }
-    if ($PSVersionTable.PSVersion.Major -ge 7) { $a.SkipCertificateCheck = $true; $a.SkipHttpErrorCheck = $true }
-    try { $r = Invoke-WebRequest @a; return @{ status = [int]$r.StatusCode; text = [string]$r.Content } }
-    catch {
-        $resp = $_.Exception.Response
-        if ($resp) { $txt = ''; try { $sr = New-Object IO.StreamReader($resp.GetResponseStream()); $txt = $sr.ReadToEnd() } catch { }; return @{ status = [int]$resp.StatusCode; text = $txt } }
-        throw
-    }
-}
-
-function Invoke-GuiSession([string]$base, [string]$user, [string]$pass, $profile) {
-    $res = @{ ok = $false; error = ''; pages = @() }
-    if ($PSVersionTable.PSVersion.Major -lt 7) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls
-        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-    }
-    $g = $profile.gui
-    $ws = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    try {
-        $lp = Web ($base + $(Ternary $g.loginPage $g.loginPage '/')) 'GET' $ws '' ''
-        $res.pages += @{ name = 'login_page'; text = $lp.text }
-        $token = ''
-        if ($g.tokenRegex) { $m = [regex]::Match($lp.text, [string]$g.tokenRegex); if ($m.Success) { $token = $m.Groups[$m.Groups.Count - 1].Value } }
-        $pw = Enc-Password $pass ([string]$g.passwordEncoding) $token
-        $E = { param($s) [Uri]::EscapeDataString([string]$s) }
-        $url = [string]$g.loginUrl; $body = [string]$g.loginBody
-        if (-not $body) {
-            # auto: the first <form> holding a password field
-            $fm = [regex]::Match($lp.text, '(?is)<form[^>]*>.*?</form>')
-            foreach ($f in [regex]::Matches($lp.text, '(?is)<form[^>]*>.*?</form>')) { if ($f.Value -match '(?i)type\s*=\s*["'']?password') { $fm = $f; break } }
-            if (-not $fm.Success) { throw 'no login form found on the GUI login page – set gui.loginUrl / gui.loginBody in ont_profile.json' }
-            if (-not $url) { $am = [regex]::Match($fm.Value, '(?i)<form[^>]*action\s*=\s*["'']([^"'']*)'); $url = Ternary $am.Success $am.Groups[1].Value $g.loginPage }
-            $pairs = @()
-            foreach ($in in [regex]::Matches($fm.Value, '(?is)<input[^>]*>')) {
-                $nm = [regex]::Match($in.Value, '(?i)name\s*=\s*["'']?([^"''\s>]+)'); if (-not $nm.Success) { continue }
-                $ty = [regex]::Match($in.Value, '(?i)type\s*=\s*["'']?([^"''\s>]+)'); $type = Ternary $ty.Success $ty.Groups[1].Value.ToLower() 'text'
-                $va = [regex]::Match($in.Value, '(?i)value\s*=\s*["'']([^"'']*)'); $val = Ternary $va.Success $va.Groups[1].Value ''
-                $n = $nm.Groups[1].Value
-                if ($type -eq 'password') { $val = $pw }
-                elseif ($type -in @('hidden', 'submit')) { }
-                elseif ($type -in @('button', 'checkbox', 'radio', 'reset', 'image', 'file')) { continue }
-                elseif ($n -match '(?i)user|login|name|account|usr') { $val = $user }
-                $pairs += "$(& $E $n)=$(& $E $val)"
-            }
-            $body = $pairs -join '&'
-        } else {
-            $body = $body.Replace('{user}', (& $E $user)).Replace('{pass}', (& $E $pw)).Replace('{token}', (& $E $token))
-        }
-        if ($url -notmatch '^https?://') { $url = $base + '/' + $url.TrimStart('/') }
-        $lr = Web $url 'POST' $ws $body ($base + '/')
-        $res.pages += @{ name = 'login_response'; text = $lr.text }
-        $okLogin = if ($g.successRegex) { $lr.text -match [string]$g.successRegex } else { $lr.status -lt 400 -and $lr.text -notmatch '(?i)type\s*=\s*["'']?password' -and $lr.text -notmatch '(?i)(incorrect|invalid|wrong)\s+(user|password|account)|login failed' }
-        if (-not $okLogin) { throw "GUI login failed (HTTP $($lr.status)) – check user / password or set gui.loginUrl, loginBody, passwordEncoding in ont_profile.json" }
-        foreach ($pg in @($g.pages)) {
-            if (-not $pg) { continue }
-            if ($pg -match '(?i)reboot|reset|restore|factory|upgrade|logout|delete|apply|commit') { $res.pages += @{ name = "skipped:$pg"; text = '[skipped – page name looks like an action, not a status page]' }; continue }
-            try { $r = Web ($base + '/' + ([string]$pg).TrimStart('/')) 'GET' $ws '' ($base + '/'); $res.pages += @{ name = [string]$pg; text = $r.text } }
-            catch { $res.pages += @{ name = [string]$pg; text = "[ERROR] $($_.Exception.Message)" } }
-        }
-        if ($g.logoutUrl) { try { $null = Web ($base + '/' + ([string]$g.logoutUrl).TrimStart('/')) 'GET' $ws '' '' } catch { } }
-        $res.ok = $true
-    } catch { $res.error = $_.Exception.Message }
-    $res
-}
-
-# ===================================================================================== ONT client parser (CLI text, HTML, JS arrays, JSON → one record per MAC)
-$RX_MAC = '(?i)\b([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})\b'
-$RX_V4 = '\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b'
-$RX_PORT = '(?i)\b(LAN\s?\d|ETH\s?\d|SSID\s?\d{1,2}|(?:2\.4|5|6)\s?G(?:Hz)?|wl\d(?:\.\d)?|ath\d{1,2}|ra\d|rai\d|wlan\d(?:-\d)?|eth\d(?:\.\d+)?|Wi-?Fi|Wireless|Ethernet|Wired)\b'
-$RX_DT = '\b(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2})\b'
-
-function Norm-Mac([string]$m) { ($m -replace '-', ':').ToLower() }
-function MediaOfPort([string]$p) {
-    if (-not $p) { return '' }
-    if ($p -match '(?i)wl|ath|ra\d|rai|wlan|ssid|wi-?fi|wireless|G(Hz)?$') { return 'Wi-Fi' }
-    if ($p -match '(?i)lan|eth|wired|ethernet') { return 'Ethernet' }
-    ''
-}
-function DurSec([string]$s) {
-    $m = [regex]::Match($s, '(?i)(\d+)\s*(?:day|d)s?\s*,?\s*(\d{1,2}):(\d{2}):(\d{2})')
-    if ($m.Success) { return [long]$m.Groups[1].Value * 86400 + [long]$m.Groups[2].Value * 3600 + [long]$m.Groups[3].Value * 60 + [long]$m.Groups[4].Value }
-    $m = [regex]::Match($s, '(?i)(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?\s*)?(\d+)\s*s(?:ec(?:onds?)?)?\b')
-    if ($m.Success -and $m.Value.Trim()) { return [long]("0" + $m.Groups[1].Value) * 3600 + [long]("0" + $m.Groups[2].Value) * 60 + [long]$m.Groups[3].Value }
-    $m = [regex]::Match($s, '(?<![\d:.])(\d{1,3}):(\d{2}):(\d{2})(?![\d:])')
-    if ($m.Success) { return [long]$m.Groups[1].Value * 3600 + [long]$m.Groups[2].Value * 60 + [long]$m.Groups[3].Value }
-    $null
-}
-
-<# Flattens HTML / JS / JSON into one logical record per line. #>
-function Flatten-Text([string]$t) {
-    $x = $t -replace '(?i)</tr>|</li>|<br\s*/?>|</p>|</div>', "`n"
-    $x = $x -replace '\}\s*,\s*\{', "}`n{" -replace '\)\s*,\s*new\s', ")`nnew " -replace '\)\s*;', ");`n" -replace '\\n', "`n"
-    $x = $x -replace '(?i)</t[dh]>', ' | ' -replace '<[^>]+>', ' '
-    $x = [Net.WebUtility]::HtmlDecode($x)
-    $x = [regex]::Replace($x, '\\x([0-9a-fA-F]{2})', [Text.RegularExpressions.MatchEvaluator] { param($mm) [string][char][Convert]::ToInt32($mm.Groups[1].Value, 16) })
-    $x -replace '[ \t]+', ' '
-}
-
-function Parse-OntText([string]$text, [string]$source, [string]$ontIp, $portMap, [long]$queryAt) {
-    $recs = @{}; $ports = @{}; $bridge = @{}; $uptime = $null; $ontEpoch = $null
-    $section = ''; $header = ''
-    $um = [regex]::Match($text, '(?m)^\s*(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s*$')                            # /proc/uptime
-    if ($um.Success) { $uptime = [double]$um.Groups[1].Value }
-    else { $um = [regex]::Match($text, '(?i)\bup\s+(?:(\d+)\s*days?,\s*)?(\d{1,2}):(\d{2})|\bup\s+(\d+)\s*min'); if ($um.Success) { $uptime = Ternary $um.Groups[4].Success ([double]$um.Groups[4].Value * 60) ([double]("0" + $um.Groups[1].Value) * 86400 + [double]$um.Groups[2].Value * 3600 + [double]$um.Groups[3].Value * 60) } }
-    $em = [regex]::Match($text, '(?m)^\s*(1[5-9]\d{8}|[2-3]\d{9})\s*$'); if ($em.Success) { $ontEpoch = [long]$em.Groups[1].Value }   # date +%s
-    foreach ($raw in ((Flatten-Text $text) -split "`r?`n")) {
-        $l = $raw.Trim(); if (-not $l) { continue }
-        if ($l -match '^([A-Za-z][\w.\-]*)\s+\((\d+)\)$') { $bridge[$matches[2]] = $matches[1]; continue }                       # brctl showstp: "eth0 (2)"
-        if ($l -match '^###\s*(.+)$') { $section = $matches[1]; $header = ''; continue }
-        if ($l -match '^==\s*(\S+)') { $section = $matches[1]; continue }
-        if ($l -match '^PORT\s+(\S+)\s+speed=(-?\d*)\s+state=(\S*)') {                                     # port status helper line
-            $pn = $matches[1]; if ($pn -match '^(lo|sit|ip6|gre|bond|dummy|teql|tunl|imq|ifb)') { continue }
-            $ports[$pn] = [pscustomobject]@{ port = $pn; label = $(if ($portMap -and $portMap.$pn) { $portMap.$pn } else { $pn }); speedMbps = $(if ($matches[2] -and [int]$matches[2] -gt 0) { [int]$matches[2] } else { $null }); state = $matches[3]; source = $source }
-            continue
-        }
-        $mm = [regex]::Matches($l, $RX_MAC)
-        if ($mm.Count -eq 0) { if ($l -match '[A-Za-z]{3,}' -and $l.Length -lt 200 -and $l -notmatch '(?i)--\s*more|press any key|[>#\$%]\s*$') { $header = $l }; continue }
-        $mac = Norm-Mac $mm[0].Groups[1].Value
-        if ($mac -eq '00:00:00:00:00:00' -or $mac -eq 'ff:ff:ff:ff:ff:ff') { continue }
-        $ctx = "$section $header"
-        $r = $recs[$mac]
-        if (-not $r) { $r = [ordered]@{ mac = $mac; ipv4 = ''; ipv6 = @(); host = ''; port = ''; media = ''; speed = ''; rssi = ''; leaseRemainSec = $null; leaseExpiresAt = $null; onlineSec = $null; stamp = ''; sources = @(); raw = @() }; $recs[$mac] = $r }
-        if ($r.sources -notcontains $source) { $r.sources += $source }
-        if ($r.raw.Count -lt 4) { $r.raw += (OneLine $l 220) }
-        foreach ($v in [regex]::Matches($l, $RX_V4)) { $ip = $v.Groups[1].Value; if ($ip -ne $ontIp -and $ip -notlike '255.*' -and $ip -ne '0.0.0.0' -and $ip -notlike '*.255' -and -not $r.ipv4) { $r.ipv4 = $ip } }
-        foreach ($tok in ($l -split '[\s,;|"''()\[\]{}=]+')) {
-            if ($tok -match ':' -and $tok -notmatch $RX_MAC -and ($tok.Split(':').Count -ge 3)) { $a = $null; if ([Net.IPAddress]::TryParse($tok, [ref]$a) -and [string]$a.AddressFamily -eq 'InterNetworkV6' -and (V6Kind $tok) -ne 'OTHER' -and $r.ipv6 -notcontains $tok) { $r.ipv6 += $tok } }
-        }
-        $pt = [regex]::Match($l, $RX_PORT)
-        if (-not $pt.Success -and $section) { $pt = [regex]::Match($section, $RX_PORT) }
-        if ($pt.Success -and (-not $r.port -or $r.port -like 'bridge port*')) { $raw = $pt.Groups[1].Value; $r.port = $(if ($portMap -and $portMap.$raw) { $portMap.$raw } else { $raw }); $r.media = MediaOfPort $r.port }
-        if ($l -match '^\s*(\d+)\s+' + $RX_MAC + '\s+(yes|no)\s+([\d.]+)' -and -not $r.port) { $r.port = "bridge port $($matches[1])" }    # brctl showmacs
-        if (-not $r.media) { $r.media = MediaOfPort $r.port; if (-not $r.media -and $ctx -match '(?i)wl|wlan|station|assoc|wireless|ssid') { $r.media = 'Wi-Fi' } }
-        $sp = [regex]::Match($l, '(?i)\b(\d+(?:\.\d+)?)\s*(Mbps|Mbit/s|Mb/s|Gbps|Gbit/s)\b'); if (-not $sp.Success) { $sp = [regex]::Match($l, '(?i)\b(10|100|1000|2500|10000)\s*M?\s*/?\s*(Full|Half)\b') }
-        if ($sp.Success -and -not $r.speed) { $r.speed = $sp.Value }
-        $rs = [regex]::Match($l, '(-\d{2,3})\s*dBm'); if ($rs.Success) { $r.rssi = $rs.Groups[1].Value }
-        $dt = [regex]::Match($l, $RX_DT); if ($dt.Success) { $r.stamp = $dt.Groups[1].Value }
-        $ep = [regex]::Match($l, '^\s*(1[5-9]\d{8}|[2-3]\d{9})\s+' + $RX_MAC); if ($ep.Success) { $r.leaseExpiresAt = [long]$ep.Groups[1].Value }          # dnsmasq leases
-        $ds = DurSec ($l -replace $RX_MAC, '' -replace $RX_V4, '' -replace $RX_DT, '')
-        if ($null -ne $ds) {
-            if ("$ctx $l" -match '(?i)lease|expir|remain') { $r.leaseRemainSec = $ds } elseif ("$ctx $l" -match '(?i)online|connect|uptime|duration|assoc|inactive|time') { if ("$ctx $l" -notmatch '(?i)inactive') { $r.onlineSec = $ds } }
-        }
-        $hm = [regex]::Match($l, '(?i)(?:host\s*name|hostname|device\s*name)\s*[:=]\s*"?([\w.\-]+)'); if ($hm.Success) { $r.host = $hm.Groups[1].Value }
-        elseif ($ep.Success) { $f = $l -split '\s+'; if ($f.Count -ge 4 -and $f[3] -ne '*') { $r.host = $f[3] } }
-    }
-    foreach ($r in $recs.Values) {
-        if ($r.port -match '^bridge port (\d+)$' -and $bridge[$matches[1]]) { $if = $bridge[$matches[1]]; $r.port = $(if ($portMap -and $portMap.$if) { $portMap.$if } else { $if }); $r.media = MediaOfPort $if }
-    }
-    [pscustomobject]@{ clients = @($recs.Values | ForEach-Object { [pscustomobject]$_ }); ports = @($ports.Values); uptimeSec = $uptime; ontEpoch = $ontEpoch; queryAt = $queryAt }
-}
-
-<# Merges CLI + GUI views; derives each client's IP allocation time. #>
-function Merge-OntViews($views, [long]$leaseSec, [long]$t0) {
-    $by = @{}; $ports = @(); $uptime = $null; $clockOffset = $null; $q = 0
-    foreach ($v in @($views)) {
-        if ($null -ne $v.uptimeSec -and $null -eq $uptime) { $uptime = $v.uptimeSec; $q = $v.queryAt }
-        if ($null -ne $v.ontEpoch -and $null -eq $clockOffset) { $clockOffset = $v.ontEpoch * 1000 - $v.queryAt }       # ONT clock − laptop clock (ms)
-        $ports += @($v.ports)
-        foreach ($c in @($v.clients)) {
-            $k = $c.mac
-            if (-not $by.ContainsKey($k)) { $by[$k] = $c | Select-Object *; $by[$k] | Add-Member -NotePropertyName queryAt -NotePropertyValue $v.queryAt -Force; continue }
-            $e = $by[$k]
-            foreach ($f in @('ipv4', 'host', 'port', 'media', 'speed', 'rssi', 'stamp')) { if (-not $e.$f -and $c.$f) { $e.$f = $c.$f } }
-            foreach ($f in @('leaseRemainSec', 'leaseExpiresAt', 'onlineSec')) { if ($null -eq $e.$f -and $null -ne $c.$f) { $e.$f = $c.$f } }
-            $e.ipv6 = @(@($e.ipv6) + @($c.ipv6) | Select-Object -Unique)
-            $e.sources = @(@($e.sources) + @($c.sources) | Select-Object -Unique)
-            $e.raw = @(@($e.raw) + @($c.raw) | Select-Object -First 6)
-        }
-    }
-    $bootAt = $null; if ($null -ne $uptime) { $bootAt = [long]($q - $uptime * 1000) }
-    foreach ($e in $by.Values) {
-        $alloc = $null; $how = ''
-        if ($null -ne $e.leaseExpiresAt -and $leaseSec -gt 0 -and $null -ne $clockOffset) { $alloc = $e.leaseExpiresAt * 1000 - $clockOffset - $leaseSec * 1000; $how = 'lease expiry − lease time' }
-        elseif ($null -ne $e.leaseRemainSec -and $leaseSec -gt 0 -and $e.leaseRemainSec -le $leaseSec) { $alloc = $e.queryAt - ($leaseSec - $e.leaseRemainSec) * 1000; $how = 'lease time − remaining' }
-        elseif ($null -ne $e.onlineSec) { $alloc = $e.queryAt - $e.onlineSec * 1000; $how = 'ONT online time' }
-        elseif ($e.stamp -and $null -ne $clockOffset) { try { $alloc = [DateTimeOffset]::new([datetime]::Parse($e.stamp.Replace('/', '-'), $INV)).ToUnixTimeMilliseconds() - $clockOffset; $how = 'ONT timestamp' } catch { } }
-        $e | Add-Member -NotePropertyName allocatedAt -NotePropertyValue $alloc -Force
-        $e | Add-Member -NotePropertyName allocHow -NotePropertyValue $how -Force
-        $e | Add-Member -NotePropertyName allocAfterOnMs -NotePropertyValue $(if ($null -ne $alloc -and $t0) { [long]($alloc - $t0) } else { $null }) -Force
-    }
-    [pscustomobject]@{ clients = @($by.Values | Sort-Object { $_.media }, { $_.port }, { $_.ipv4 }); ports = @($ports | Sort-Object port -Unique); uptimeSec = $uptime; ontBootAt = $bootAt; clockOffsetMs = $clockOffset }
 }
 
 # ===================================================================================== lower layer (Windows event logs)
@@ -995,38 +558,6 @@ function Run-Pings($it) {
     }
 }
 
-<# Phase 4 – the ONT's own view (CLI and/or GUI). #>
-function Query-Ont($it, [string]$rawDir) {
-    if ($OntCli -eq 'none' -and -not $OntGui) { return }
-    $views = @(); $ip = $script:OntAddr
-    $leaseSec = [long](MaxOf @($it.media.Values | ForEach-Object { $_.leaseSec }))
-    $tag = 'iter{0:000}' -f $it.index
-    if ($OntCli -ne 'none') {
-        $q = NowMs
-        $port = Ternary ($CliPort -gt 0) $CliPort (Ternary ($OntCli -eq 'ssh') 22 23)
-        $cmds = @($script:Prof.cli.commands | Where-Object { $_ })
-        $cr = if ($OntCli -eq 'ssh') { Invoke-SshSession $ip $port $OntUser $OntPassword $script:Prof $cmds } else { Invoke-TelnetSession $ip $port $OntUser $OntPassword $script:Prof $cmds }
-        $f = Join-Path $rawDir "$($tag)_$($OntCli).txt"; [IO.File]::WriteAllText($f, $cr.text, (New-Object Text.UTF8Encoding $false)); $it.ontRawFiles += (Split-Path $f -Leaf)
-        if ($cr.ok) { $views += Parse-OntText $cr.text $OntCli.ToUpper() $ip $script:Prof.portMap $q; TL $it "ONT $($OntCli.ToUpper()) query done" } else { $it.ontErrors += "$($OntCli.ToUpper()): $($cr.error)"; TL $it "ONT $($OntCli.ToUpper()) query failed – $($cr.error)" }
-    }
-    if ($OntGui) {
-        $q = NowMs
-        $base = "$($GuiScheme)://$ip$(if ($GuiPort -gt 0) { ":$GuiPort" })"
-        $gr = Invoke-GuiSession $base $script:GuiUserEff $script:GuiPassEff $script:Prof
-        $k = 0
-        foreach ($pg in $gr.pages) {
-            $k++; $nm = ($pg.name -replace '[^A-Za-z0-9_.-]+', '_'); if ($nm.Length -gt 40) { $nm = $nm.Substring($nm.Length - 40) }
-            $f = Join-Path $rawDir ("{0}_gui{1:00}_{2}.html" -f $tag, $k, $nm); [IO.File]::WriteAllText($f, [string]$pg.text, (New-Object Text.UTF8Encoding $false)); $it.ontRawFiles += (Split-Path $f -Leaf)
-            if ($pg.name -notlike 'login_*' -and $pg.name -notlike 'skipped:*') { $views += Parse-OntText ([string]$pg.text) 'GUI' $ip $script:Prof.portMap $q }
-        }
-        if ($gr.ok) { TL $it "ONT GUI login ok – $(@($script:Prof.gui.pages).Count) page(s) read" } else { $it.ontErrors += "GUI: $($gr.error)"; TL $it "ONT GUI failed – $($gr.error)" }
-    }
-    if ($views.Count) {
-        $it.ont = Merge-OntViews $views $leaseSec $it.t0
-        if ($it.ont.ontBootAt) { $it.ontBootAt = $it.ont.ontBootAt; $it.ontUptimeSec = $it.ont.uptimeSec }
-    }
-}
-
 <# Verdict per medium. Every KPI is judged on its own (pass / fail / not reached). #>
 function Evaluate($it) {
     $t0 = $it.t0
@@ -1065,14 +596,6 @@ function Evaluate($it) {
         if ($r.v4At -and $OntIp -and -not (SameSubnet24 $r.v4 $OntIp)) { $w += "IPv4 $($r.v4) not in the ONT LAN subnet" }
         if ($r.inet4At -and -not $r.ncsi4At) { $w += 'Windows NCSI never showed IPv4 Internet although pings worked' }
         if ($r.v4At -and $r.flaps -gt 0) { $w += "link dropped $($r.flaps)x during boot" }
-        if ($it.ont -and $r.v4At) {
-            $c = @($it.ont.clients | Where-Object { $_.mac -eq $r.mac }) | Select-Object -First 1
-            if ($c) {
-                $r.ontSees = (@($c.port, $c.ipv4, $(if ($c.speed) { $c.speed }), $(if ($null -ne $c.allocAfterOnMs) { "alloc +$(N (Sec $c.allocAfterOnMs)) s" })) | Where-Object { $_ }) -join ' · '
-                if ($c.ipv4 -and $c.ipv4 -ne $r.v4) { $w += "ONT lists this laptop with $($c.ipv4), laptop has $($r.v4)" }
-                if ($c.media -and $c.media -ne $M) { $w += "ONT shows this $M client on $($c.media)" }
-            } else { $r.ontSees = 'not listed by the ONT'; $w += 'ONT client list does not show this adapter' }
-        }
         $r.warnings = $w
     }
     $it.passed = (@($it.media.Values | Where-Object { -not $_.passed }).Count -eq 0)
@@ -1119,23 +642,6 @@ function RunCsv($run) {
     }
     [void]$sb.Append("`r`n").Append((CsvLine $ITER_HEADERS)).Append("`r`n")
     foreach ($it in $run.iterations) { foreach ($r in $it.media.Values) { [void]$sb.Append((CsvLine ([object[]](IterRow $run $it $r)))).Append("`r`n") } }
-    $sb.ToString()
-}
-
-$CLIENT_HEADERS = @('Run ID', 'Iteration', 'MAC', 'IPv4', 'IPv6', 'Host name', 'ONT port / media', 'Media', 'Speed', 'RSSI', 'Lease remaining (s)', 'Online (s)',
-    'IP allocated at', 'Allocated (s after ONT ON)', 'Derived from', 'Test laptop adapter', 'Seen by', 'Raw')
-function ClientsCsv($run) {
-    $sb = New-Object Text.StringBuilder
-    [void]$sb.Append((CsvLine $CLIENT_HEADERS)).Append("`r`n")
-    foreach ($it in $run.iterations) {
-        if (-not $it.ont) { continue }
-        foreach ($c in $it.ont.clients) {
-            $mine = (@($it.media.Values | Where-Object { $_.mac -eq $c.mac } | ForEach-Object { $MNAME[$_.medium] }) -join ' ')
-            [void]$sb.Append((CsvLine @($run.runId, $it.index, $c.mac, $c.ipv4, (@($c.ipv6) -join ' '), $c.host, $c.port, $c.media, $c.speed, $c.rssi, $c.leaseRemainSec, $c.onlineSec,
-                        (FmtT $c.allocatedAt), (Sec $c.allocAfterOnMs), $c.allocHow, $mine, (@($c.sources) -join '+'), (@($c.raw) -join ' || ')))).Append("`r`n")
-        }
-        foreach ($p in $it.ont.ports) { [void]$sb.Append((CsvLine @($run.runId, $it.index, '', '', '', '', "$($p.label) ($($p.port))", (MediaOfPort $p.port), (Ternary $p.speedMbps "$($p.speedMbps) Mbps" ''), '', '', '', '', '', "port status: $($p.state)", '', $p.source, ''))).Append("`r`n") }
-    }
     $sb.ToString()
 }
 
@@ -1308,42 +814,14 @@ function ReportHtml($run) {
     }
     A '</table><div class="small">Times in seconds after ONT power-ON (T0). Cuts = power cuts seen by the laptop in that cycle.</div>'
 
-    $withOnt = @($its | Where-Object { $_.ont })
-    A '<h2>ONT view – connected clients (CLI / GUI)</h2>'
-    if ($withOnt.Count -eq 0) {
-        A "<div class='small'>$(Ternary ($run.ontAccess -eq 'off') 'ONT access was not enabled for this run (use -OntCli telnet|ssh and/or -OntGui).' ("No client data parsed. $(HtmlEnc ((@($its | ForEach-Object { $_.ontErrors }) | Select-Object -Unique -First 3) -join ' · ')) – check the raw outputs in the ont_raw folder and ont_profile.json."))</div>"
-    } else {
-        $last = $withOnt[-1]
-        A "<div class='small'>Last query: iteration $($last.index)$(if ($last.ontUptimeSec) { " · ONT uptime $(N (R1 $last.ontUptimeSec)) s" }) · sources: $(HtmlEnc ((@($last.ont.clients | ForEach-Object { $_.sources }) | Select-Object -Unique) -join ', '))</div>"
-        A '<table class="it"><tr><th>MAC</th><th>IPv4</th><th>IPv6</th><th>Port / media</th><th>Speed / RSSI</th><th>IP allocated</th><th>After ONT ON</th><th>Client</th></tr>'
-        foreach ($c in $last.ont.clients) {
-            $mine = (@($last.media.Values | Where-Object { $_.mac -eq $c.mac } | ForEach-Object { "test laptop ($($MNAME[$_.medium]))" }) -join ' ')
-            A "<tr><td class='mono'>$($c.mac)</td><td>$(HtmlEnc $c.ipv4)</td><td class='mono'>$(HtmlEnc ((@($c.ipv6) | Select-Object -First 2) -join ' '))</td><td>$(HtmlEnc ((@($c.port, $c.media) | Where-Object { $_ } | Select-Object -Unique) -join ' · '))</td><td>$(HtmlEnc ((@($c.speed, $(if ($c.rssi) { "$($c.rssi) dBm" })) | Where-Object { $_ }) -join ' · '))</td><td>$(HtmlEnc (FmtT $c.allocatedAt))<div class='small'>$(HtmlEnc $c.allocHow)</div></td><td class='n'>$(N (Sec $c.allocAfterOnMs))</td><td>$(HtmlEnc ((@($c.host, $mine) | Where-Object { $_ }) -join ' · '))</td></tr>"
-        }
-        A '</table>'
-        if (@($last.ont.ports).Count) {
-            A '<table class="it"><tr><th>ONT port</th><th>Interface</th><th>State</th><th>Speed</th></tr>'
-            foreach ($p in $last.ont.ports) { A "<tr><td>$(HtmlEnc $p.label)</td><td class='mono'>$(HtmlEnc $p.port)</td><td>$(HtmlEnc $p.state)</td><td class='n'>$(if ($p.speedMbps) { "$($p.speedMbps) Mbps" } else { '-' })</td></tr>" }
-            A '</table>'
-        }
-        $agg = @{}
-        foreach ($it in $withOnt) { foreach ($c in $it.ont.clients) { if (-not $agg[$c.mac]) { $agg[$c.mac] = @{ n = 0; ips = @(); ports = @(); alloc = @() } }; $a = $agg[$c.mac]; $a.n++; if ($c.ipv4 -and $a.ips -notcontains $c.ipv4) { $a.ips += $c.ipv4 }; if ($c.port -and $a.ports -notcontains $c.port) { $a.ports += $c.port }; if ($null -ne $c.allocAfterOnMs) { $a.alloc += (Sec $c.allocAfterOnMs) } } }
-        if ($withOnt.Count -gt 1) {
-            A "<table class='it'><tr><th>MAC (all $($withOnt.Count) queries)</th><th>Seen</th><th>IPv4 seen</th><th>Ports</th><th>Allocated after ONT ON min / avg / max (s)</th></tr>"
-            foreach ($k in ($agg.Keys | Sort-Object)) { $a = $agg[$k]; $s = Stat3 $a.alloc; A "<tr><td class='mono'>$k</td><td class='n'>$($a.n)/$($withOnt.Count)</td><td>$(HtmlEnc ($a.ips -join ', '))</td><td>$(HtmlEnc ($a.ports -join ', '))</td><td class='n'>$($s[0]) / $($s[1]) / $($s[2])</td></tr>" }
-            A '</table>'
-        }
-    }
-
     A '<h2>Setup and agenda</h2><table class="kv">'
     foreach ($kv in @(@('Laptop', "$($run.deviceName) · $($run.deviceModel) · $($run.os)"), @('Ethernet adapter', $run.ethDesc), @('Wi-Fi adapter', $run.wifiDesc), @('ONT', "$($run.ont.model) $($run.ont.firmware) $($run.ont.serial) · LAN IP $($run.ontIp)"),
-            @('ONT power', 'External PDU / APC power script (flow chart: ON X s → cut → 2 s → ON … → final power-ON → boot-up). Not controlled by this script.'),
+            @('ONT power', 'External PDU / APC power script (flow chart: ON X s → cut → 2 s → ON … → final power-ON → boot-up). Not controlled by this script; no ONT SSH / GUI login.'),
             @('ONT power-ON (T0)', $run.t0Method), @('ONT access', $run.ontAccess), @('Configuration', $run.configText), @('Tester', $run.tester), @('Tool', "ONT_Bootup_Test.ps1 v$ScriptVersion"))) { A "<tr><td>$($kv[0])</td><td>$(HtmlEnc $kv[1])</td></tr>" }
     A '</table><ol>'
     A '<li>Wait for the ONT power loss (Ethernet link down; Wi-Fi loss). Further cuts in the same cycle are counted.</li>'
     A '<li>From ONT power-ON: per medium, time to link-up / Wi-Fi association, IPv4 (DHCP – APIPA does not count), global IPv6 (SLAAC / DHCPv6), ONT LAN reply, Internet IPv4 / IPv6 (first ping reply) and Windows NCSI Internet.</li>'
     A "<li>$PingCount pings to $(HtmlEnc $Ipv4Target) and $PingCount to $(HtmlEnc $Ipv6Target), $PingIntervalMs ms gap, from each medium's own address (all in parallel).</li>"
-    A '<li>ONT view over Telnet / SSH and web GUI (if enabled): connected clients per port / band, speed, client IP and allocation time; raw outputs kept in ont_raw.</li>'
     A '<li>Failures: stage + reason + Windows lower-layer cause (DHCP / DHCPv6 / WLAN / NCSI event logs). Then wait for the next power cycle.</li></ol>'
     A "<div class='small'>Generated $(HtmlEnc (Get-Date).ToString('yyyy-MM-dd HH:mm')) by ONT_Bootup_Test.ps1 v$ScriptVersion (ONT WiFi Heatmap toolkit).</div></body></html>"
     $sb.ToString()
@@ -1375,7 +853,6 @@ function Save-Outputs($run, [string]$dir, [string]$logText) {
     $bom = New-Object Text.UTF8Encoding $true; $plain = New-Object Text.UTF8Encoding $false
     $base = Join-Path $dir ("ONT_Bootup_{0}_{1}" -f ($run.deviceName -replace '[^A-Za-z0-9]+', '-'), $run.runId)
     [IO.File]::WriteAllText("$base.csv", (RunCsv $run), $bom)
-    [IO.File]::WriteAllText("$($base)_ONT_clients.csv", (ClientsCsv $run), $bom)
     [IO.File]::WriteAllText("$base.html", (ReportHtml $run), $plain)
     [IO.File]::WriteAllText("$base.json", ($run | ConvertTo-Json -Depth 9), $plain)
     if ($logText) { [IO.File]::WriteAllText("$base.log", $logText, $plain) }
@@ -1385,48 +862,10 @@ function Save-Outputs($run, [string]$dir, [string]$logText) {
 }
 
 # ===================================================================================== demo (sample report, nothing is touched)
-$DEMO_CLI = @'
-### cat /proc/uptime
-{UPTIME} 151.20
-### date +%s
-{EPOCH}
-### cat /proc/net/arp
-IP address       HW type     Flags       HW address            Mask     Device
-192.168.1.23     0x1         0x2         3c:22:fb:aa:bb:01     *        br0
-192.168.1.20     0x1         0x2         3c:22:fb:aa:bb:02     *        br0
-192.168.1.31     0x1         0x2         a8:6b:ad:10:20:30     *        br0
-### cat /tmp/dhcp.leases /var/dhcp.leases /var/lib/misc/dnsmasq.leases /tmp/dnsmasq.leases 2>/dev/null
-{EXP1} 3c:22:fb:aa:bb:01 192.168.1.23 DEMO-LAPTOP 01:3c:22:fb:aa:bb:01
-{EXP2} 3c:22:fb:aa:bb:02 192.168.1.20 DEMO-LAPTOP 01:3c:22:fb:aa:bb:02
-{EXP3} a8:6b:ad:10:20:30 192.168.1.31 Galaxy-S23 *
-### brctl showmacs br0 2>/dev/null
-port no mac addr                is local?       ageing timer
-  2     3c:22:fb:aa:bb:01       no                 0.42
-  5     3c:22:fb:aa:bb:02       no                 0.10
-  6     a8:6b:ad:10:20:30       no                 3.81
-### brctl showstp br0
-eth0 (2)
-wl0 (5)
-wl1 (6)
-### PORT helper
-PORT eth0 speed=1000 state=up
-PORT eth1 speed=-1 state=down
-PORT eth2 speed=-1 state=down
-PORT eth3 speed=-1 state=down
-PORT wl0 speed= state=up
-PORT wl1 speed= state=up
-### for w in wl0 wl1 wl0.1 wl1.1; do ...
-== wl0
-assoclist 3c:22:fb:aa:bb:02
-== wl1
-assoclist a8:6b:ad:10:20:30
-'@
-
 function Demo-Run {
     $rnd = New-Object Random 11
     $script:Med = @{ ETH = @{ name = 'Ethernet'; mac = '3c:22:fb:aa:bb:01'; ifIndex = 7 }; WIFI = @{ name = 'Wi-Fi'; mac = '3c:22:fb:aa:bb:02'; ifIndex = 12 } }
     $script:OntAddr = '192.168.1.1'
-    $prof = ($DEFAULT_PROFILE | ConvertFrom-Json).profiles.'generic-linux'
     $t = (NowMs) - 3600000
     $its = @()
     for ($i = 1; $i -le 10; $i++) {
@@ -1460,12 +899,6 @@ function Demo-Run {
         }
         if ($i -eq 9) { $w.ping6 = & { $recs = @(); for ($k = 0; $k -lt 10; $k++) { $recs += [pscustomobject]@{ seq = $k + 1; t0 = $t0 + 200000 + $k * 1000; t1 = 0; text = $(if ($k % 4 -ne 3) { "Reply from 2001:4860:4860::8888: time=$(18 + $k)ms" } else { 'Request timed out.' }) } }; PingStats '2001:4860:4860::8888' $w.v6 $recs } }
         foreach ($r in @($e, $w)) { foreach ($pp in @($r.ping4, $r.ping6)) { if ($pp) { $pp.reason = PingReason $pp $(Ternary ($pp.target -match ':') 'IPv6' 'IPv4') $MNAME[$r.medium] } } }
-        # ONT view – parsed by the real parser from a typical busybox CLI capture
-        $q = $t0 + 215000; $up = [math]::Round(($q - $t0 - 9000) / 1000.0, 2); $ep = [long]($q / 1000)
-        $txt = $DEMO_CLI.Replace('{UPTIME}', $up.ToString($INV)).Replace('{EPOCH}', "$ep").Replace('{EXP1}', "$([long](($e.v4At)/1000) + 86400)").Replace('{EXP2}', "$([long](($w.v4At)/1000) + 86400)").Replace('{EXP3}', "$([long](($t0 + 71000)/1000) + 86400)")
-        if ($i -eq 4) { $txt = $txt -replace '(?m)^.*3c:22:fb:aa:bb:02.*$\r?\n?', '' }
-        $v = Parse-OntText $txt 'TELNET' '192.168.1.1' $prof.portMap $q
-        $it.ont = Merge-OntViews @($v) 86400 $t0; $it.ontBootAt = $it.ont.ontBootAt; $it.ontUptimeSec = $it.ont.uptimeSec
         $it.timeline = @([pscustomobject]@{ t = $it.lossAt; event = 'ONT power loss – Ethernet link down' }, [pscustomobject]@{ t = $it.lastCutAt; event = 'power cut #2' }, [pscustomobject]@{ t = $e.upAt; event = 'Ethernet link up 1000 Mbps' }, [pscustomobject]@{ t = $e.v4At; event = 'Ethernet IPv4 192.168.1.23' })
         Evaluate $it
         $it.endedAt = $t0 + 230000; $its += $it
@@ -1475,7 +908,7 @@ function Demo-Run {
         runId = 'BOOT-DEMO-' + (Get-Date).ToString('yyyyMMdd-HHmm'); deviceName = 'DEMO-LAPTOP'; deviceModel = 'Dell Latitude 5440 (demo)'; os = 'Windows 11 Pro 23H2 (build 22631)'
         ethDesc = 'Ethernet · Intel(R) Ethernet Connection I219-LM · 3c:22:fb:aa:bb:01'; wifiDesc = 'Wi-Fi · Intel(R) Wi-Fi 6E AX211 160MHz · 3c:22:fb:aa:bb:02'; ontIp = '192.168.1.1'
         ont = [ordered]@{ model = $(Ternary $OntModel $OntModel 'gnx46 (demo)'); firmware = $(Ternary $OntFirmware $OntFirmware 'demo-fw'); serial = $OntSerial }
-        ontAccess = 'Telnet (profile generic-linux)'; tester = 'Pritam'; startedAt = $its[0].lossAt - 5000; endedAt = $its[-1].endedAt; stoppedReason = 'Completed'
+        ontAccess = 'off'; tester = 'Pritam'; startedAt = $its[0].lossAt - 5000; endedAt = $its[-1].endedAt; stoppedReason = 'Completed'
         t0Method = 'marker file written by the power script at the final power-ON (exact)'; configText = (ConfigText); iterations = $its
     }
 }
@@ -1490,7 +923,7 @@ if ($Demo) {
     Say 'DEMO – synthetic 10-boot run (nothing is touched)' 'Cyan'
     $run = Demo-Run
     $o = Save-Outputs $run (Join-Path $OutDir ('DEMO_' + $run.runId)) "demo log`n"
-    Say "Saved: $($o.base).csv / _ONT_clients.csv / .html$(if ($o.pdf) { ' / .pdf' })" 'Green'
+    Say "Saved: $($o.base).csv / .html$(if ($o.pdf) { ' / .pdf' })" 'Green'
     return
 }
 
@@ -1498,14 +931,15 @@ if (-not $IsWin) { throw 'This script runs on Windows (use -Demo elsewhere).' }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Say 'Note: not running as Administrator – Windows event-log root causes may be incomplete (use Run_Test4.bat).' 'Yellow' }
 function Ask([string]$q, $def) { $a = Read-Host "$q [$def]"; if ([string]::IsNullOrWhiteSpace($a)) { $def } else { $a.Trim() } }
-function AskSecret([string]$q) { $s = Read-Host $q -AsSecureString; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }
 
 Say '=== Test Case 4 – ONT boot-up cycle (Windows) ===' 'Cyan'
 Say 'The ONT power cycles come from your PDU power script – this window only watches and measures.' 'DarkGray'
 while ($Iterations -le 0) {
-    $a = Read-Host 'How many ONT boot-ups (iterations) should be captured?'
+    $a = Read-Host 'How many ONT boot-ups (iterations) should be captured? [Enter = 10]'
+    if ([string]::IsNullOrWhiteSpace($a)) { $Iterations = 10; break }
     [int]$n = 0; if ([int]::TryParse(($a + '').Trim(), [ref]$n) -and $n -gt 0) { $Iterations = $n } else { Say '  please type a number greater than 0' 'Yellow' }
 }
+Say "  → $Iterations boot-up(s)" 'DarkGray'
 $interactive = ($PSBoundParameters.Keys | Where-Object { $_ -ne 'Iterations' }).Count -eq 0 -and [Environment]::UserInteractive
 
 Find-Adapters
@@ -1514,26 +948,21 @@ foreach ($m in $MEDIA) { if ($script:Med.ContainsKey($m)) { $st = MediaState $m;
 if (-not $OntIp) { foreach ($m in $MEDIA) { if (-not $OntIp -and $script:Med.ContainsKey($m)) { $OntIp = (MediaState $m).gw4 } } }
 if (-not $OntIp) { $OntIp = '192.168.1.1' }
 
+if ($interactive -and $script:Med.ContainsKey('WIFI') -and $script:Med.ContainsKey('ETH')) {
+    # the Android phone is the Wi-Fi client in this test; the laptop Wi-Fi is measured only when it is on the ONT too
+    $ws = MediaState 'WIFI'
+    $def = Ternary ($ws.up -and (SameSubnet24 $ws.v4 $OntIp) -and $ws.v4) 'y' 'n'
+    if ((Ask "Also measure the laptop Wi-Fi ($($script:Med.WIFI.name))? y/n" $def) -notmatch '^[yY]') { $script:Med.Remove('WIFI'); Say '  laptop Wi-Fi not measured (Ethernet only)' 'DarkGray' }
+}
 if ($interactive) {
     $OntIp = Ask 'ONT LAN IP' $OntIp
     $Ipv6Optional = ((Ask 'Is IPv6 mandatory? y/n' 'y') -match '^[nN]')
     $mk = Ask 'Power-ON marker file written by the power script (Enter = none)' ''
     if ($mk) { $PowerOnMarker = $mk }
     $OntModel = Ask 'ONT model' $OntModel; $OntFirmware = Ask 'ONT firmware' $OntFirmware; $OntSerial = Ask 'ONT serial (optional)' $OntSerial
-    $OntCli = (Ask 'ONT CLI auto-login: none / telnet / ssh' 'telnet').ToLower(); if ($OntCli -notin @('none', 'telnet', 'ssh')) { $OntCli = 'none' }
-    $OntGui = [switch]((Ask 'ONT web GUI auto-login y/n' 'y') -match '^[yY]')
-    if ($OntGui) { $GuiScheme = (Ask 'GUI http / https' $GuiScheme).ToLower() }
     $Tester = Ask 'Tester' $Tester
 }
 $script:OntAddr = $OntIp
-if ($OntCli -ne 'none' -or $OntGui) {
-    if (-not $OntUser) { $OntUser = Read-Host 'ONT login user' }
-    if (-not $OntPassword) { $OntPassword = AskSecret 'ONT login password (hidden)' }
-    $script:GuiUserEff = Ternary $GuiUser $GuiUser $OntUser
-    $script:GuiPassEff = Ternary $GuiPassword $GuiPassword $OntPassword
-    if (-not (Test-Path -LiteralPath $ProfileFile)) { try { [IO.File]::WriteAllText($ProfileFile, $DEFAULT_PROFILE, (New-Object Text.UTF8Encoding $false)); Say "  created $ProfileFile (edit commands / GUI pages for your ONT)" 'DarkCyan' } catch { } }
-    $script:Prof = Load-OntProfile
-}
 $script:WifiProfile = ''
 if ($script:Med.ContainsKey('WIFI')) {
     $w0 = Get-WlanInfo $script:Med['WIFI'].name; $script:WifiProfile = $w0.profile
@@ -1543,26 +972,23 @@ if ($script:Med.ContainsKey('WIFI')) {
 $cs = $null; $os = $null
 try { $cs = Get-CimInstance Win32_ComputerSystem; $os = Get-CimInstance Win32_OperatingSystem } catch { }
 $runId = 'BOOT-' + (Get-Date).ToString('yyyyMMdd-HHmmss')
-$accessText = (@($(if ($OntCli -ne 'none') { "$($OntCli.ToUpper()) ${OntUser}@${OntIp}" }), $(if ($OntGui) { "web GUI ${GuiScheme}://${OntIp}" })) | Where-Object { $_ }) -join ' + '
-if ($accessText -and $script:Prof) { $accessText += " (profile $($script:Prof.name))" }
 $run = [pscustomobject][ordered]@{
     runId = $runId; deviceName = $DeviceName; deviceModel = $(if ($cs) { "$($cs.Manufacturer) $($cs.Model)".Trim() } else { 'Windows PC' })
     os = $(if ($os) { "$($os.Caption) $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DisplayVersion) (build $($os.BuildNumber))" } else { 'Windows' })
     ethDesc = $(if ($script:Med.ContainsKey('ETH')) { "$($script:Med.ETH.name) · $($script:Med.ETH.desc) · $($script:Med.ETH.mac)" } else { 'not used' })
     wifiDesc = $(if ($script:Med.ContainsKey('WIFI')) { "$($script:Med.WIFI.name) · $($script:Med.WIFI.desc) · $($script:Med.WIFI.mac)" } else { 'not used' })
     ontIp = $OntIp; ont = [ordered]@{ model = $OntModel; firmware = $OntFirmware; serial = $OntSerial }
-    ontAccess = $(Ternary $accessText $accessText 'off'); tester = $Tester; startedAt = (NowMs); endedAt = 0; stoppedReason = ''
+    ontAccess = 'off (no ONT SSH / GUI login in this test)'; tester = $Tester; startedAt = (NowMs); endedAt = 0; stoppedReason = ''
     t0Method = $(Ternary $PowerOnMarker "marker file $PowerOnMarker written by the power script at the final power-ON (exact); fallback: last power cut seen + $OffGapSec s" "last power cut seen by the laptop + $OffGapSec s (estimate – add -PowerOnMarker for the exact time)")
     configText = (ConfigText); iterations = @()
 }
 $dir = Join-Path $OutDir ("{0}_{1}" -f ($DeviceName -replace '[^A-Za-z0-9]+', '-'), $runId)
-$rawDir = Join-Path $dir 'ont_raw'
-New-Item -ItemType Directory -Force -Path $rawDir | Out-Null
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($l in @('Microsoft-Windows-Dhcp-Client/Operational', 'Microsoft-Windows-Dhcpv6-Client/Operational')) { try { & wevtutil sl $l /e:true 2>$null | Out-Null } catch { } }
 
 Say ''
 Say "=== Test Case 4 · $runId · $Iterations boot-up(s) ===" 'Cyan'
-Say "ONT    : $OntIp $OntModel $OntFirmware · access: $($run.ontAccess)"
+Say "ONT    : $OntIp $OntModel $OntFirmware · no ONT login (power by the PDU script)"
 Say "T0     : $($run.t0Method)"
 Say "Config : $($run.configText)"
 Say "Output : $dir"
@@ -1589,7 +1015,6 @@ try {
         else {
             Pause-Ms ($SettleSec * 1000)
             Run-Pings $it
-            try { Query-Ont $it $rawDir } catch { $it.ontErrors += $_.Exception.Message }
         }
         Evaluate $it
         if (@($it.media.Values | Where-Object { -not $_.passed }).Count) {
@@ -1608,8 +1033,6 @@ try {
             else { Say ("      {0,-8} {1} → FAIL {2}: {3}" -f $MNAME[$r.medium], $s, $STAGE[$r.failStage], $r.reason) 'Red'; if ($r.logCause) { Say "               lower layer: $($r.logCause)" 'Yellow' } }
             if (@($r.warnings).Count) { Say "               ⚠ $(@($r.warnings) -join '; ')" 'Yellow' }
         }
-        if ($it.ont) { Say ("      ONT: {0} client(s) · {1}" -f @($it.ont.clients).Count, ((@($it.ont.clients | ForEach-Object { "$($_.ipv4) $($_.port)".Trim() }) | Select-Object -First 6) -join ' | ')) 'DarkCyan' }
-        foreach ($e in $it.ontErrors) { Say "      ONT access: $e" 'Yellow' }
         try { $run.iterations = @($its); [IO.File]::WriteAllText((Join-Path $dir 'progress.csv'), (RunCsv $run), (New-Object Text.UTF8Encoding $true)) } catch { }
     }
     if (-not $run.stoppedReason) { $run.stoppedReason = 'Completed' }
@@ -1635,6 +1058,6 @@ try {
         $parts = foreach ($k in $KPIS.Keys) { $c = KpiCount @($its) $m $k; "$k $($c.pass)/$($c.pass + $c.fail)" }
         Say "  $($MNAME[$m]): $($parts -join ' · ')"
     }
-    Say "  Files: $($o.base).csv / _ONT_clients.csv / .html$(if ($o.pdf) { ' / .pdf' }) / .log · raw ONT outputs in ont_raw\" 'Green'
+    Say "  Files: $($o.base).csv / .html$(if ($o.pdf) { ' / .pdf' }) / .log" 'Green'
     if ($o.pdf -and [Environment]::UserInteractive) { try { Invoke-Item $o.pdf } catch { } }
 }

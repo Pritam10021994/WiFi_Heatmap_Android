@@ -2,5 +2,6 @@
 <paths>
     <files-path name="sessions" path="sessions/" />
     <files-path name="ux" path="ux/" />
+    <files-path name="boot" path="boot/" />
     <cache-path name="exports" path="exports/" />
 </paths>

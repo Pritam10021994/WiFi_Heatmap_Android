@@ -5,9 +5,12 @@ script does the power cycles shown in the flow chart. This script only watches t
 each boot-up.
 
 ## Setup
-1. Connect the laptop to the ONT by **Ethernet and Wi-Fi**. Tick *Connect automatically* on the Wi-Fi profile.
-2. Double-click `Run_Test4.bat`. It asks first **how many ONT boot-ups to capture**, then for the ONT IP,
-   whether IPv6 is mandatory, the marker file, the ONT details, and the Telnet/SSH and web-GUI logins.
+1. Connect the laptop to the ONT by **Ethernet**, and the Android phone by **Wi-Fi**. On the phone open
+   ONT WiFi Heatmap → **ONT boot-up cycle (Test 4)** and start it with the same number of iterations.
+   (The laptop Wi-Fi can be measured too – tick *Connect automatically* on its Wi-Fi profile.)
+2. Double-click `Run_Test4.bat`. It asks first **how many ONT boot-ups to capture** (Enter = 10), whether to
+   also measure the laptop Wi-Fi, then the ONT IP, whether IPv6 is mandatory, the marker file and the ONT details.
+   There is **no ONT SSH / Telnet / GUI login** in this test.
 3. Start or keep running your power script. Ctrl+C stops the test, and the results so far are kept.
 
 ## What is measured per boot, per medium (Ethernet and Wi-Fi)
@@ -21,8 +24,6 @@ each boot-up.
   and Windows NCSI "Internet" for IPv4 and IPv6.
 - **10 × ping to 8.8.8.8 and 10 × ping to 2001:4860:4860::8888 with a 1000 ms gap**, sent from each medium's
   own address. All series run in parallel.
-- The ONT's own view (optional): connected clients, port or Wi-Fi band, link speed, IP address, IP
-  allocation time, LAN port status and ONT uptime. The ONT uptime gives the exact ONT kernel start time.
 
 ## ONT power-ON time (T0) – recommended: a marker file
 Without a marker, T0 is estimated as *last power cut seen + 2 s*. The laptop cannot see a power cut while the
@@ -38,31 +39,24 @@ test with `-PowerOnMarker C:\pdu\ont_on.txt`.
 | PowerShell | `[DateTimeOffset]::Now.ToUnixTimeMilliseconds() \| Set-Content C:\pdu\ont_on.txt` |
 | Batch | `echo on> C:\pdu\ont_on.txt` (the file time is used) |
 
-## ONT access (Telnet / SSH / web GUI)
-- **Telnet** is built in (PuTTY-style auto-login, `--More--` paging, `su` / `enable` steps).
-- **SSH** uses `plink.exe` from PuTTY. On first contact the host key is accepted once.
-- **Web GUI**: the login form is auto-detected (hidden token fields are kept), or set `gui.loginUrl`,
-  `gui.loginBody` and `gui.passwordEncoding` (`plain`, `base64`, `md5`, `sha256`, `sha256-token`). Status pages
-  go in `gui.pages`.
-- All commands and pages are in **`ont_profile.json`**. The `generic-linux` profile covers busybox ONTs
-  (`/proc/net/arp`, DHCP leases, `brctl`, `wl` / `iw` station lists, `/sys/class/net/*/speed`, uptime).
-  For a vendor CLI, fill in the `custom` profile and run with `-OntProfile custom`.
-- **Read-only guard:** commands such as reboot, reset, restore, factory, set, save or commit, and GUI pages with
-  an action name, are always skipped.
-- The raw outputs of every query are saved in `ont_raw\`, so the parsers can be tuned to your firmware.
-
 ## Outputs (`results\<PC>_<RunId>\`)
 - `ONT_Bootup_….csv`: one row per boot × medium, with 75 columns including the KPI verdicts and the root cause.
-- `…_ONT_clients.csv`: ONT clients and port status for every boot.
 - `.html` and `.pdf`: KPI pass/fail per medium, timing statistics, 3 charts, failure causes, iterations,
-  ONT client view, setup.
-- `.json`, `.log` (Windows DHCP / DHCPv6 / WLAN / NCSI events) and `ont_raw\`.
+  setup.
+- `.json` and `.log` (Windows DHCP / DHCPv6 / WLAN / NCSI events).
 
 ## Examples
 ```
 Run_Test4.bat
-Run_Test4.bat -Iterations 250 -PowerOnMarker C:\pdu\ont_on.txt -OntCli telnet -OntUser admin -OntGui
+Run_Test4.bat -Iterations 250 -PowerOnMarker C:\pdu\ont_on.txt
 Run_Test4.bat -Iterations 20 -WifiAdapter none            (Ethernet only)
 Run_Test4.bat -Iterations 20 -Ipv6Optional -WifiKick
 powershell -File ONT_Bootup_Test.ps1 -Demo                (sample report, touches nothing)
 ```
+
+## Android phone (Wi-Fi client)
+ONT WiFi Heatmap app → **ONT boot-up cycle (Test 4)**. Iterations default to 10. Keep the screen open (it stays
+awake). For each boot it records Wi-Fi association, IPv4, global IPv6, ONT LAN reply, Internet IPv4 / IPv6,
+Android validation (the phone's equivalent of NCSI) and 10 + 10 pings at 1000 ms. It writes a CSV with **the same
+75 columns** as the laptop CSV, plus a PDF, to `Download/ONT_Heatmaps`. Windows-only columns (DHCP lease obtained,
+APIPA) and ONT-login columns (ONT kernel start, ONT sees this client) stay empty.

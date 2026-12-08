@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
@@ -186,6 +187,7 @@ fun HomeScreen(
     onOpen: (String) -> Unit,
     onRadio: () -> Unit,
     onSteering: () -> Unit = {},
+    onBootup: () -> Unit = {},
     onConnDisc: () -> Unit,
     onSettings: () -> Unit,
     onLogout: () -> Unit,
@@ -224,6 +226,12 @@ fun HomeScreen(
                 ActionTile(
                     "Connect–Disconnect test", "TC3 · Wi-Fi OFF/ON, auto-connect, IPv4/IPv6 + ping · Master/slave",
                     Icons.Rounded.SyncAlt, Brand.Amber, Modifier.fillMaxWidth(), onConnDisc,
+                )
+            }
+            item {
+                ActionTile(
+                    "ONT boot-up cycle", "Test 4 · IPv4 / IPv6 / Internet time after every ONT power-ON · 10 + 10 pings",
+                    Icons.Rounded.Refresh, Brand.Green, Modifier.fillMaxWidth(), onBootup,
                 )
             }
             item {

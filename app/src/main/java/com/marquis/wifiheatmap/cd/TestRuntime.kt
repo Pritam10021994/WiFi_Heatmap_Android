@@ -39,6 +39,8 @@ class TestRuntime private constructor(val app: Context) {
     val slave = SlaveAgent(app, settings, engine, link)
     /** Test 5 – band / AP steering under live calls (overlay). */
     val ux = com.marquis.wifiheatmap.ux.UxEngine(app, link)
+    /** Test 4 – ONT boot-up cycle on the phone (Wi-Fi client). */
+    val boot = com.marquis.wifiheatmap.boot.BootEngine(app, link)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     init {
@@ -88,8 +90,9 @@ class TestService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ontwifi:test").apply { setReferenceCounted(false); acquire(12 * 60 * 60 * 1000L) }
         val rt = TestRuntime.get(this)
         job = scope.launch {
-            combine(rt.engine.ui, rt.slave.ui) { e, s ->
+            combine(rt.engine.ui, rt.slave.ui, rt.boot.ui) { e, s, b ->
                 when {
+                    b.running -> "Test 4 · boot-up ${b.iteration}/${b.total} · ${b.phase}"
                     e.running -> "Iteration ${e.iteration}${if (e.total > 0) "/${e.total}" else ""} · ${e.phase}"
                     e.state.name == "WIFI_OFF_TIMER" -> e.phase
                     s.enabled -> "Slave mode · ${s.status}"
