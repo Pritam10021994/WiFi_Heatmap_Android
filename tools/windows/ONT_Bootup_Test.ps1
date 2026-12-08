@@ -378,7 +378,7 @@ function New-MediumResult([string]$m) {
     [pscustomobject][ordered]@{
         medium = $m; adapter = $script:Med[$m].name; mac = $script:Med[$m].mac
         sawDown = $false; downAt = 0; upAt = 0; flaps = 0; speedMbps = 0; ssid = ''; bssid = ''; band = ''; channel = 0; rssi = 0; rxMbps = 0
-        v4 = ''; v4At = 0; apipaAt = 0; gw4 = ''; dns4 = ''; dhcp = ''; leaseSec = 0; leaseObtained = 0; leaseFresh = $null; v4Origin = ''
+        v4 = ''; v4At = 0; v4CachedAt = 0; ncsiNo4 = $false; ncsiNo6 = $false; apipaAt = 0; gw4 = ''; dns4 = ''; dhcp = ''; leaseSec = 0; leaseObtained = 0; leaseFresh = $null; v4Origin = ''
         v6 = ''; v6At = 0; v6Origin = ''; gw6 = ''; dns6 = ''
         gwReplyAt = 0; inet4At = 0; inet6At = 0; ncsi4At = 0; ncsi6At = 0; ncsiText = ''
         ping4 = $null; ping6 = $null; ontSees = ''
@@ -386,7 +386,8 @@ function New-MediumResult([string]$m) {
     }
 }
 function Reset-Medium($r) {
-    foreach ($f in @('upAt', 'v4At', 'apipaAt', 'v6At', 'gwReplyAt', 'inet4At', 'inet6At', 'ncsi4At', 'ncsi6At', 'speedMbps')) { $r.$f = 0 }
+    $r.ncsiNo4 = $false; $r.ncsiNo6 = $false
+    foreach ($f in @('upAt', 'v4At', 'v4CachedAt', 'apipaAt', 'v6At', 'gwReplyAt', 'inet4At', 'inet6At', 'ncsi4At', 'ncsi6At', 'speedMbps')) { $r.$f = 0 }
     $r.v4 = ''; $r.v6 = ''; $r.ssid = ''; $r.bssid = ''; $r.band = ''; $r.channel = 0; $r.rssi = 0; $r.rxMbps = 0
 }
 function Rel($at, $ref) { if ($at -gt 0 -and $ref -gt 0) { [long]($at - $ref) } else { $null } }
@@ -501,8 +502,12 @@ function Watch-Boot($it) {
             foreach ($m in @($it.media.Keys)) {
                 $r = $it.media[$m]; if (-not $r.v4At -and -not $r.v6At) { continue }
                 $n = NcsiState $script:Med[$m].ifIndex; $r.ncsiText = $n.text
-                if ($n.v4 -and -not $r.ncsi4At) { $r.ncsi4At = $now; TL $it "$($MNAME[$m]) NCSI IPv4 Internet" }
-                if ($n.v6 -and -not $r.ncsi6At) { $r.ncsi6At = $now; TL $it "$($MNAME[$m]) NCSI IPv6 Internet" }
+                # Right after link-up Windows still returns the cached pre-outage NCSI state for ~0.5 s ("Internet") until
+                # NCSI resets it. Accept "Internet" only after NCSI has shown "not Internet" in this boot, or once our own
+                # ping to the Internet target has answered.
+                if (-not $n.v4) { $r.ncsiNo4 = $true }; if (-not $n.v6) { $r.ncsiNo6 = $true }
+                if ($n.v4 -and -not $r.ncsi4At -and ($r.ncsiNo4 -or $r.inet4At)) { $r.ncsi4At = $now; TL $it "$($MNAME[$m]) NCSI IPv4 Internet" }
+                if ($n.v6 -and -not $r.ncsi6At -and ($r.ncsiNo6 -or $r.inet6At)) { $r.ncsi6At = $now; TL $it "$($MNAME[$m]) NCSI IPv6 Internet" }
             }
         }
         # ---- optional Wi-Fi kick (only when asked)
@@ -586,6 +591,7 @@ function Evaluate($it) {
         if ($k.IPV6 -eq 'WARN') { $w += 'no global IPv6 (optional)' }
         if ($r.ping4 -and $r.ping4.received -gt 0 -and $r.ping4.received -lt $r.ping4.sent) { $w += $r.ping4.reason }
         if ($r.ping6 -and $r.ping6.received -gt 0 -and $r.ping6.received -lt $r.ping6.sent) { $w += $r.ping6.reason }
+        if ($r.v4CachedAt) { $w += "IPv4 $($r.v4) was re-applied from the Windows cached lease at link-up; IPv4 time = DHCPACK from the ONT (1 s resolution)" }
         if ($r.apipaAt -and $r.v4At) { $w += "APIPA first, DHCP address after $(N (Sec ($r.v4At - $r.apipaAt))) s" }
         if ($null -ne $r.leaseFresh -and -not $r.leaseFresh) { $w += 'Windows kept the previous DHCP lease (no new DHCPACK after the boot)' }
         if ($OntIp -and $r.gw4 -and $r.gw4 -ne $OntIp) { $w += "IPv4 gateway $($r.gw4) is not the ONT $OntIp" }
@@ -1009,6 +1015,13 @@ try {
             $d = DhcpDetails $script:Med[$r.medium].ifIndex
             $r.leaseSec = $d.leaseSec; $r.leaseObtained = $d.leaseObtained; $r.v4Origin = $d.v4Origin; $r.v6Origin = $d.v6Origin
             if ($d.leaseObtained) { $r.leaseFresh = ($d.leaseObtained -ge $it.lossAt - 2000) }
+            # Windows re-applies its cached lease the instant the link comes up (IPv4 visible at +0 s) and confirms it
+            # with the ONT DHCP server afterwards. The real allocation is the DHCPACK time (Windows keeps whole seconds).
+            if ($r.leaseFresh -and ($r.v4At - $r.upAt) -le 1000 -and $d.leaseObtained -gt $r.v4At) {
+                $r.v4CachedAt = $r.v4At; $r.v4At = [long]$d.leaseObtained
+                $it.timeline += [pscustomobject]@{ t = $r.v4At; event = "$($MNAME[$r.medium]) DHCPACK from the ONT (IPv4 $($r.v4) confirmed)" }
+                $it.timeline = @($it.timeline | Sort-Object t)
+            }
         }
         if ($next) { $it.aborted = 'ONT lost again before the test finished'; $pending = $next }
         else {
