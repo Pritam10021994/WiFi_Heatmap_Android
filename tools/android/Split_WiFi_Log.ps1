@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Cuts a huge phone Wi-Fi log (logcat .txt, any size) into one small file per Test 3 iteration, using the
     Started times in the app's Test 3 CSV, and lists the root-cause evidence found in each piece.
@@ -29,6 +29,13 @@ param(
     [switch]$AllLines      # keep every log line in the window (default: Wi-Fi / network lines only)
 )
 $ErrorActionPreference = 'Stop'
+$Log = $Log.Trim('"', ' '); $Csv = $Csv.Trim('"', ' ')
+if (-not (Test-Path -LiteralPath $Log)) {
+    # Explorer hides extensions: wifi_log may really be wifi_log.txt (or .log)
+    $base = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Log), [IO.Path]::GetFileNameWithoutExtension($Log))
+    $alt = @("$base.txt", "$base.log", "$Log.txt", $base) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($alt) { Write-Host "Log not found as typed - using $alt" -ForegroundColor Yellow; $Log = $alt } else { throw "Log file not found: $Log" }
+}
 $Log = (Resolve-Path -LiteralPath $Log).Path
 $Csv = (Resolve-Path -LiteralPath $Csv).Path
 if (-not $OutDir) { $OutDir = Join-Path (Split-Path $Log) ('split_' + [IO.Path]::GetFileNameWithoutExtension($Log)) }
@@ -100,7 +107,7 @@ function Read-Rows([string]$path) {
     if ($hi -lt 0) { throw "No Test 3 iteration header (Device,Device ID,...) in $path" }
     ($lines[$hi..($lines.Count - 1)] -join "`n") | ConvertFrom-Csv
 }
-$FORMATS = @('yyyy-MM-dd HH:mm:ss', 'yyyy-MM-dd HH:mm', 'M/d/yyyy H:mm:ss', 'M/d/yyyy H:mm', 'd/M/yyyy H:mm:ss', 'd/M/yyyy H:mm', 'dd-MM-yyyy HH:mm:ss', 'dd-MM-yyyy HH:mm')
+$FORMATS = @('yyyy-MM-dd HH:mm:ss', 'yyyy-MM-dd HH:mm', 'M/d/yyyy H:mm:ss', 'M/d/yyyy H:mm', 'd/M/yyyy H:mm:ss', 'd/M/yyyy H:mm', 'dd-MM-yyyy HH:mm:ss', 'dd-MM-yyyy HH:mm', 'M/d/yyyy h:mm:ss tt', 'M/d/yyyy h:mm tt', 'd/M/yyyy h:mm:ss tt', 'd/M/yyyy h:mm tt', 'dd-MM-yyyy hh:mm:ss tt', 'dd-MM-yyyy hh:mm tt', 'yyyy/MM/dd HH:mm:ss')
 function Parse-Started([string]$s) {
     $d = [datetime]::MinValue
     if ([datetime]::TryParseExact($s.Trim(), [string[]]$FORMATS, [Globalization.CultureInfo]::InvariantCulture, 0, [ref]$d)) { return $d }
@@ -111,7 +118,7 @@ $rows = @(Read-Rows $Csv | Where-Object { $_.Iteration -match '^\d+$' })
 if ($rows.Count -eq 0) { throw "No iteration rows in $Csv" }
 $its = foreach ($r in $rows) {
     $st = Parse-Started $r.Started
-    if (-not $st) { Write-Warning "Iteration $($r.Iteration): cannot read Started '$($r.Started)' – skipped"; continue }
+    if (-not $st) { Write-Warning "Iteration $($r.Iteration): cannot read Started '$($r.Started)' - skipped"; continue }
     [pscustomobject]@{ Device = $r.Device; Run = $r.'Run ID'; Iteration = [int]$r.Iteration; Started = $st; Result = $r.Result
         Stage = $r.'Fail stage'; Code = $r.'Root cause code'; Cause = $r.'Root cause'; Reason = $r.Reason }
 }
@@ -138,10 +145,10 @@ $files = foreach ($p in $pick) {
 }
 $files = @($files)
 $year = $pick[0].Started.Year
-Write-Host ("Scanning {0:N1} GB for {1} iteration window(s)…" -f ((Get-Item $Log).Length / 1GB), $pick.Count) -ForegroundColor Cyan
+Write-Host ("Scanning {0:N1} GB for {1} iteration window(s)..." -f ((Get-Item $Log).Length / 1GB), $pick.Count) -ForegroundColor Cyan
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $counts = [WifiLogSplitter]::Run($Log, $year, [datetime[]]@($pick.From), [datetime[]]@($pick.To), [string[]]$files, $(if ($AllLines) { '' } else { $KEEP }))
-Write-Host ("Done in {0:N0} s – {1:N0} log lines read." -f $sw.Elapsed.TotalSeconds, $counts[$pick.Count]) -ForegroundColor Green
+Write-Host ("Done in {0:N0} s - {1:N0} log lines read." -f $sw.Elapsed.TotalSeconds, $counts[$pick.Count]) -ForegroundColor Green
 
 # ------------------------------------------------------------------ evidence per iteration
 $RULES = @(
@@ -173,7 +180,7 @@ $summary = for ($k = 0; $k -lt $pick.Count; $k++) {
         foreach ($rule in $RULES) {
             $hits = @($text | Where-Object { $_ -match $rule.rx })
             if ($hits.Count) {
-                $found += "$($rule.what) ×$($hits.Count)"
+                $found += "$($rule.what) x$($hits.Count)"
                 if ($rule.code -and $suggest -notcontains $rule.code) { $suggest += $rule.code }
             }
         }
@@ -194,4 +201,4 @@ foreach ($x in $summary) {
     Write-Host ("Iter {0,3}  {1,-5} app={2,-22} lines={3,-7} log says: {4}  [{5}]" -f $x.Iteration, $x.Result, $x.'App root cause', $x.'Log lines', $(if ($x.'Log suggests') { $x.'Log suggests' } else { '-' }), $x.'Log agrees with app') -ForegroundColor $c
 }
 Write-Host "Per-iteration logs + evidence_summary.csv in: $OutDir" -ForegroundColor Green
-Write-Host "Tip: 'Check' means the log points elsewhere – open that iteration's .log and compare with the Proof column of the negative test plan." -ForegroundColor DarkGray
+Write-Host "Tip: 'Check' means the log points elsewhere - open that iteration's .log and compare with the Proof column of the negative test plan." -ForegroundColor DarkGray

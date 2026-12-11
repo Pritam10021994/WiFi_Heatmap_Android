@@ -12,7 +12,6 @@ if not defined LOG (
 )
 if not defined CSV set /p "CSV=Test 3 CSV file     : "
 set "LOG=%LOG:"=%" & set "CSV=%CSV:"=%"
-if not exist "%LOG%" ( echo Log file not found: %LOG% & pause & exit /b 1 )
 if not exist "%CSV%" ( echo CSV file not found: %CSV% & pause & exit /b 1 )
 set "ALL="
 set /p "ALL=Also cut PASSED iterations? (y/N) : "
