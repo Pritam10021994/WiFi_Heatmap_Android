@@ -1,0 +1,86 @@
+commit: 5dc103c9429fa29c51ed88e0dbb1e034e9625e00
+result: success
+run: https://github.com/Pritam10021994/WiFi_Heatmap_Android/actions/runs/48695271454
+----- errors -----
+----- test reports -----
+----- tail -----
+> Task :app:mergeReleaseJniLibFolders
+> Task :master:mergeReleaseJniLibFolders
+> Task :master:compileReleaseUnitTestKotlin NO-SOURCE
+> Task :master:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :master:processReleaseUnitTestJavaRes NO-SOURCE
+> Task :master:testReleaseUnitTest NO-SOURCE
+> Task :app:bundleReleaseClassesToRuntimeJar
+> Task :app:bundleReleaseClassesToCompileJar
+> Task :master:mergeReleaseNativeLibs
+> Task :app:mergeReleaseNativeLibs
+
+> Task :master:stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so.
+
+> Task :master:checkReleaseDuplicateClasses
+> Task :app:checkReleaseDuplicateClasses
+> Task :master:extractReleaseNativeSymbolTables FROM-CACHE
+> Task :master:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :master:dexBuilderRelease FROM-CACHE
+> Task :master:desugarReleaseFileDependencies FROM-CACHE
+> Task :app:compileReleaseUnitTestKotlin FROM-CACHE
+> Task :app:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :master:mergeReleaseStartupProfile
+> Task :app:processReleaseUnitTestJavaRes
+> Task :app:testReleaseUnitTest FROM-CACHE
+
+> Task :app:stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so.
+
+> Task :app:dexBuilderRelease FROM-CACHE
+> Task :app:extractReleaseNativeSymbolTables FROM-CACHE
+> Task :app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:desugarReleaseFileDependencies FROM-CACHE
+> Task :app:mergeReleaseStartupProfile
+> Task :master:mergeExtDexRelease FROM-CACHE
+> Task :app:mergeExtDexRelease FROM-CACHE
+> Task :master:mergeDexRelease FROM-CACHE
+> Task :master:mergeReleaseGlobalSynthetics FROM-CACHE
+> Task :master:mergeReleaseArtProfile
+> Task :master:mergeReleaseShaders
+> Task :master:compileReleaseArtProfile FROM-CACHE
+> Task :master:compileReleaseShaders NO-SOURCE
+> Task :master:generateReleaseAssets UP-TO-DATE
+> Task :master:mergeReleaseAssets
+> Task :master:compressReleaseAssets FROM-CACHE
+> Task :app:mergeDexRelease FROM-CACHE
+> Task :master:extractReleaseVersionControlInfo
+> Task :app:mergeReleaseArtProfile
+> Task :app:mergeReleaseGlobalSynthetics FROM-CACHE
+> Task :master:optimizeReleaseResources FROM-CACHE
+> Task :app:compileReleaseArtProfile FROM-CACHE
+> Task :app:mergeReleaseShaders
+> Task :app:compileReleaseShaders NO-SOURCE
+> Task :app:generateReleaseAssets UP-TO-DATE
+> Task :app:mergeReleaseAssets
+> Task :app:compressReleaseAssets FROM-CACHE
+> Task :app:extractReleaseVersionControlInfo
+> Task :app:optimizeReleaseResources FROM-CACHE
+> Task :app:collectReleaseDependencies
+> Task :master:collectReleaseDependencies
+> Task :master:sdkReleaseDependencyData
+> Task :app:sdkReleaseDependencyData
+> Task :app:validateSigningRelease
+> Task :master:validateSigningRelease
+> Task :master:writeReleaseAppMetadata
+> Task :app:writeReleaseAppMetadata
+> Task :app:writeReleaseSigningConfigVersions
+> Task :master:writeReleaseSigningConfigVersions
+> Task :master:mergeReleaseJavaResource
+> Task :app:mergeReleaseJavaResource
+> Task :app:packageRelease
+> Task :app:createReleaseApkListingFileRedirect
+> Task :app:assembleRelease
+> Task :master:packageRelease
+> Task :master:createReleaseApkListingFileRedirect
+> Task :master:assembleRelease
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/build-1796954705118.json
+
+BUILD SUCCESSFUL in 23s
+103 actionable tasks: 50 executed, 53 from cache
