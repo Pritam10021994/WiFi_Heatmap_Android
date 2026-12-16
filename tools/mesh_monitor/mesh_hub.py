@@ -511,6 +511,11 @@ def lan_ips():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles (cp1252) cannot print → or emoji
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="lab.json")
     ap.add_argument("--init", action="store_true", help="write an example lab.json")

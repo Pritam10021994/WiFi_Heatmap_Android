@@ -1,0 +1,29 @@
+Test 6 hub and web map (ONT + M1/M2/M3 mesh live monitor)
+=========================================================
+
+Needs: Python 3.8 or newer (python.org, tick "Add python.exe to PATH" when installing).
+
+1) DEMO / simulation (no ONT, no SSH, nothing else to install)
+   Windows : double-click Run_Demo.bat
+   Mac/Linux: ./run_demo.sh
+   Then open  http://localhost:8080/  in Chrome or Edge.
+   The demo lab cycles Star -> Daisy -> Hybrid every ~70 s, moves clients between
+   rings / nodes / bands, and simulates one Test 6 phone with KPIs and failures.
+   Event logs are written to the mesh_logs folder next to these files
+   ("Logs folder" button in the page).
+
+2) REAL LAB (laptop wired to an ONT LAN port)
+   Windows: double-click Run_Live_Lab.bat
+     - first time it creates lab.json and opens it: fill in IP / user / password
+       of ONT, M1, M2, M3, save, and run Run_Live_Lab.bat again
+     - it installs paramiko (SSH library) and starts the hub
+   On each test phone: app -> Mesh live monitor -> Hub URL = the address the
+   hub prints (http://<laptop IP>:8080), then Start.
+   Allow port 8080 in Windows Firewall if Windows asks.
+
+Files
+   mesh_hub.py        hub: polling, topology detection, events, logs, web server
+   mesh_collector.py  SSH collector for the ONT (iw) and MediaTek APs (iwpriv)
+   index.html         the web map
+   README.md          full documentation (topology rules, events, log folders)
+   test_mesh_hub.py   offline tests:  python -m unittest test_mesh_hub.py
