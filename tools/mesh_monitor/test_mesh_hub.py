@@ -113,5 +113,51 @@ class Events(unittest.TestCase):
         self.assertEqual([hub.zone(r) for r in (-55, -60, -65, -75, -85, None)], ["GOOD", "GOOD", "MODERATE", "POOR", "BAD", "NONE"])
 
 
+class FakeCli:
+    """Interactive channel of an ONT: SSH login lands in a vendor CLI, 'sh' asks for the shell password, then ash."""
+    def __init__(self, shell_pw="secret"):
+        self.out, self.state, self.pw, self.echo = ["Welcome to the ONT\r\nAirtel> "], "cli", shell_pw, True
+
+    def recv_ready(self):
+        return bool(self.out)
+
+    def recv(self, n):
+        return self.out.pop(0).encode()
+
+    def send(self, data):
+        line = data.rstrip("\n")
+        if self.state == "cli":
+            if line == "sh":
+                self.state = "pw"; self.out.append("sh\r\nPassword: ")
+            else:
+                self.out.append(line + "\r\nAirtel> ")
+        elif self.state == "pw":
+            if line == self.pw:
+                self.state = "sh"; self.out.append("\r\n\r\nBusyBox v1.31 built-in shell (ash)\r\n\x1b[1m# \x1b[0m")
+            else:
+                self.out.append("\r\nIncorrect password\r\nAirtel> "); self.state = "cli"
+        else:
+            if line.startswith("stty -echo"):
+                self.echo = False; self.out.append("MESHMON# ")
+                return
+            cmd, mark = line.rsplit("; echo ", 1)
+            res = {"uname -a": "Linux ONT 4.4.198 #1 SMP mips GNU/Linux"}.get(cmd, "out of " + cmd)
+            self.out.append(("" if not self.echo else line + "\r\n") + res + "\r\n" + mark + "\r\nMESHMON# ")
+
+
+class ShellLogin(unittest.TestCase):
+    def test_cli_sh_password_then_commands(self):
+        ch = FakeCli()
+        log = mc.shell_login(ch, {"enter": "sh", "password": "secret", "timeout": 3})
+        self.assertIn("Password", log)
+        self.assertNotIn("secret", log)
+        self.assertEqual(mc.shell_run(ch, "uname -a").strip(), "Linux ONT 4.4.198 #1 SMP mips GNU/Linux")
+        self.assertEqual(mc.shell_run(ch, "cat /proc/uptime").strip(), "out of cat /proc/uptime")
+
+    def test_wrong_shell_password(self):
+        with self.assertRaises(PermissionError):
+            mc.shell_login(FakeCli(), {"enter": "sh", "password": "nope", "timeout": 3})
+
+
 if __name__ == "__main__":
     unittest.main()

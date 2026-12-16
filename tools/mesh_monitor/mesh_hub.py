@@ -266,7 +266,6 @@ class Hub:
                 txt = node.run(script)
             except Exception as ex:
                 txt = f"could not log in to {n['id']} ({n['ip']}): {ex}"
-                node.cli = None
             raw = self.raw.get(n["id"], {})
             txt += "\n\n##### last collector output\n" + "\n".join(f"=== {k}\n{v}" for k, v in raw.items() if k != "dmesg")
             (d / f"node_{n['id']}_{tag}.txt").write_text(txt, encoding="utf-8")
@@ -510,6 +509,28 @@ def lan_ips():
     return sorted(ips) or ["<this-PC-IP>"]
 
 
+def test_login(cfg, which):
+    ok = True
+    for n in cfg["nodes"]:
+        if which != "all" and n["id"] != which:
+            continue
+        node = mc.Node(n)
+        print(f"===== {n['id']}  ssh {n.get('user', 'root')}@{n['ip']}:{n.get('port', 22)}"
+              + (f"  then '{n['shell'].get('enter', 'sh')}' + shell password" if n.get("shell") else ""))
+        try:
+            out = node.run("id; uname -a; cat /proc/uptime; iw dev 2>/dev/null | head -n 30; ls /sys/class/net")
+            if node.login_log:
+                print("--- login steps (password hidden)\n" + node.login_log.strip()[-1500:])
+            print("--- shell output\n" + out.strip())
+            print(f"===== {n['id']}: OK\n")
+        except Exception as e:
+            ok = False
+            print(f"===== {n['id']}: FAILED - {type(e).__name__}: {e}\n")
+        finally:
+            node.close()
+    return 0 if ok else 1
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):  # Windows consoles (cp1252) cannot print → or emoji
         try:
@@ -522,6 +543,8 @@ def main():
     ap.add_argument("--demo", action="store_true", help="simulated lab (no SSH)")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--logs", default="mesh_logs", help="folder for sessions, events and logs")
+    ap.add_argument("--test-login", nargs="?", const="all", metavar="NODE_ID",
+                    help="log in to each node (or one), show the login steps and a few read-only commands, then exit")
     a = ap.parse_args()
     if a.init:
         ex = dict(mc.EXAMPLE, zones=ZONES, logAfterSec=15)
@@ -538,6 +561,8 @@ def main():
         except ImportError:
             sys.exit("paramiko is missing: run  pip install paramiko")
         cfg = json.loads(pathlib.Path(a.config).read_text())
+    if a.test_login:
+        return test_login(cfg, a.test_login)
     hub = Hub(cfg, a.logs, demo=a.demo)
     Handler.hub = hub
     threading.Thread(target=hub.loop, daemon=True).start()

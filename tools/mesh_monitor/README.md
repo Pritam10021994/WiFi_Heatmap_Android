@@ -9,7 +9,14 @@ test phones running Test 6, and serves the live web map.
 1. Install Python 3.8+ and run `pip install paramiko`.
 2. Copy this folder to the laptop, for example `C:\MeshHub`.
 3. Run `python mesh_hub.py --init`. This writes `lab.json`.
-4. Edit `lab.json`: `ip`, `user` and `password` of each node. Leave `"parent": "auto"` and `"backhaul": "auto"` on the agents and the hub
+4. Edit `lab.json`: `ip`, `user` and `password` of each node.
+   * **ONT login** (pre-condition: SSH enabled on the ONT from the ACS, and the L2 / shell password). The hub repeats the PuTTY steps:
+     SSH to the gateway IP on port 22 as `admin` with the admin password → the ONT's CLI → types `sh` → answers the shell password →
+     Linux shell. In `lab.json` that is `"user": "admin"`, `"password": "<admin password>"` and
+     `"shell": {"enter": "sh", "password": "<shell password>"}`. The same `shell` block works on any node whose SSH lands in a CLI;
+     leave it out where SSH opens a shell directly (the MediaTek agents logged in as `root`).
+   * Check the logins before a run: `python mesh_hub.py --test-login` (or `--test-login ONT`). It shows the login steps with the passwords hidden and the output of `id`, `uname -a` and `iw dev`.
+   * The shell stays open between polls (one login per node, not one per poll). Only read-only commands are sent. Leave `"parent": "auto"` and `"backhaul": "auto"` on the agents and the hub
    works the topology out by itself (see below). Set them only to force a value.
    * ONT (Zyxel, mac80211): `"driver": "iw"`, `radios` `wlan1` = 2.4 GHz, `wlan0` = 5 GHz, `backhaulBss` `["wlan0-vap2"]` (hidden EasyMesh backhaul).
    * Agents (MediaTek): `radios` `ra0` = 2.4 GHz, `rax0` = 5 GHz, `apcli` `["apcli0", "apclix0"]`.

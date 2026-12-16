@@ -34,7 +34,8 @@ EXAMPLE = {
     "ponLink": "GPON",
     "output": "snapshot.json",
     "nodes": [
-        {"id": "ONT", "ip": "192.168.1.1", "user": "root", "password": "CHANGE_ME", "parent": None, "root": True,
+        {"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "CHANGE_ME", "parent": None, "root": True,
+         "shell": {"enter": "sh", "password": "CHANGE_ME_SHELL_PASSWORD"},
          "driver": "iw", "radios": {"2.4G": "wlan1", "5G": "wlan0"}, "backhaulBss": ["wlan0-vap2"],
          "leases": True},
         {"id": "M1", "ip": "192.168.1.2", "user": "root", "password": "CHANGE_ME", "parent": "auto",
@@ -262,30 +263,108 @@ def common_cmds(n):
     return parts
 
 
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\r")
+PROMPT = re.compile(r"[>#$%:\]]\s*$")
+PW_PROMPT = re.compile(r"pass(word|wd)[^\n]*:\s*$", re.I)
+DENIED = re.compile(r"denied|incorrect|invalid|failed|wrong|error", re.I)
+
+
+def read_until(ch, pattern, timeout, quiet=0.0):
+    """Read an interactive channel until pattern matches the text (ANSI codes and CRs removed), or the timeout."""
+    buf, t_end, last = "", time.time() + timeout, time.time()
+    while time.time() < t_end:
+        if ch.recv_ready():
+            buf += ch.recv(65536).decode("utf-8", "replace")
+            last = time.time()
+            clean = ANSI.sub("", buf)
+            if pattern.search(clean) and time.time() - last >= quiet:
+                return clean
+        else:
+            clean = ANSI.sub("", buf)
+            if quiet and clean and pattern.search(clean) and time.time() - last >= quiet:
+                return clean
+            time.sleep(0.05)
+    raise TimeoutError("no prompt after %ss; last output: %r" % (timeout, ANSI.sub("", buf)[-200:]))
+
+
+def shell_login(ch, sh):
+    """Vendor CLI -> Linux shell, the manual PuTTY steps: after the SSH login (admin) the CLI prompt appears,
+    type the enter command ("sh"), answer the shell password, wait for the shell prompt. Returns the login transcript."""
+    log = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.6)
+    for step in sh.get("before", []):                # optional extra CLI commands before "sh"
+        ch.send(step + "\n"); log += read_until(ch, PROMPT, 10, quiet=0.4)
+    ch.send(sh.get("enter", "sh") + "\n")
+    out = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.6)
+    log += out
+    if PW_PROMPT.search(out.strip().splitlines()[-1] if out.strip() else ""):
+        ch.send(str(sh.get("password", "")) + "\n")
+        out = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.8)
+        log += out.replace(str(sh.get("password", "")), "****") if sh.get("password") else out
+        tail = out.strip().splitlines()[-3:] if out.strip() else []
+        if any(DENIED.search(x) for x in tail) or (tail and PW_PROMPT.search(tail[-1])):
+            raise PermissionError("shell password refused: %r" % "\n".join(tail)[-200:])
+    # quiet, predictable shell: no echo, fixed prompt
+    ch.send("stty -echo 2>/dev/null; PS1='MESHMON# '; export PS1\n")
+    read_until(ch, re.compile(r"MESHMON# \s*$"), 8, quiet=0.3)
+    return log
+
+
+def shell_run(ch, cmd, timeout=20):
+    """Run one command line in the logged-in shell and return its output (up to a unique end marker)."""
+    mark = "MMEND%06d" % (int(time.time() * 1000) % 1000000)
+    ch.send("%s; echo %s\n" % (cmd, mark))
+    txt = read_until(ch, re.compile(r"(?m)^%s\s*$" % mark), timeout)
+    body = re.split(r"(?m)^%s\s*$" % mark, txt)[0]
+    lines = body.split("\n")
+    if lines and mark in lines[0]:                   # echo still on: drop the echoed command
+        lines = lines[1:]
+    return "\n".join(lines)
+
+
 class Node:
     def __init__(self, cfg):
+        import threading
         self.cfg, self.cli, self.prev_net, self.prev_cpu, self.prev_t = cfg, None, None, None, None
         self.prev_sta, self.prev_survey = {}, {}
+        self.ch, self.lock, self.login_log = None, threading.Lock(), ""
 
-    def run(self, cmd):
+    def connect(self):
         import paramiko
-        if self.cli is None:
-            self.cli = paramiko.SSHClient()
-            self.cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            self.cli.connect(self.cfg["ip"], username=self.cfg.get("user", "root"),
-                             password=self.cfg.get("password") or None, timeout=5,
-                             look_for_keys=not self.cfg.get("password"), allow_agent=False)
-        _, so, _ = self.cli.exec_command(cmd, timeout=15)
-        return so.read().decode("utf-8", "replace")
+        self.cli = paramiko.SSHClient()
+        self.cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.cli.connect(self.cfg["ip"], port=int(self.cfg.get("port", 22)), username=self.cfg.get("user", "root"),
+                         password=self.cfg.get("password") or None, timeout=8,
+                         look_for_keys=not self.cfg.get("password"), allow_agent=False)
+        sh = self.cfg.get("shell")
+        if sh:
+            self.ch = self.cli.invoke_shell(width=4000, height=200)
+            self.login_log = shell_login(self.ch, sh)
+
+    def close(self):
+        try:
+            if self.cli:
+                self.cli.close()
+        finally:
+            self.cli, self.ch = None, None
+
+    def run(self, cmd, timeout=20):
+        with self.lock:
+            try:
+                if self.cli is None:
+                    self.connect()
+                if self.ch is not None:
+                    return shell_run(self.ch, cmd, timeout)
+                _, so, _ = self.cli.exec_command(cmd, timeout=timeout)
+                return so.read().decode("utf-8", "replace")
+            except Exception:
+                self.close()
+                raise
 
     def poll(self):
         try:
             text = self.run(node_cmd(self.cfg))
         except Exception as e:
-            if self.cli:
-                self.cli.close()
-            self.cli = None
-            return {"error": str(e)}
+            return {"error": f"{type(e).__name__}: {e}"}
         return sections(text)
 
 
