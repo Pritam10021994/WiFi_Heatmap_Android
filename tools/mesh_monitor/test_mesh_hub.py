@@ -1,0 +1,117 @@
+"""Offline tests of topology detection, wired clients and hub events:  python -m unittest test_mesh_hub.py"""
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import mesh_collector as mc  # noqa: E402
+import mesh_hub as hub  # noqa: E402
+
+ONT, M1, M2, M3 = "88:f3:d5:77:11:57", "44:5e:82:79:c8:d6", "44:5e:82:79:c9:10", "44:5e:82:79:ca:40"
+
+
+class N:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+
+def setup(fdb, wifi_clients=(), bh_seen=None, apcli=None):
+    """fdb: {node: [(mac, port)]}; returns snap after resolve_topology."""
+    cfgs = [{"id": "ONT", "ip": "1", "parent": None, "driver": "iw"}] + [{"id": i, "ip": "x", "parent": "auto"} for i in ("M1", "M2", "M3")]
+    macs = {"ONT": ONT, "M1": M1, "M2": M2, "M3": M3}
+    raw = {}
+    for c in cfgs:
+        nid = c["id"]
+        raw[nid] = {"ifaddr": f"br0 {macs[nid]}\neth0 {macs[nid]}\nlo 00:00:00:00:00:00",
+                    "fdb": "\n".join(f"{m} dev {p} master br0" for m, p in fdb.get(nid, [])) + f"\n{macs[nid]} dev eth0 master br0 permanent"}
+    snap = {"nodes": [{"id": c["id"], "ip": c["ip"], "role": "controller" if c["id"] == "ONT" else "agent", "online": True,
+                       "parent": None if c["id"] == "ONT" else "auto",
+                       "backhaul": (apcli or {}).get(c["id"], {"type": "wired", "linkMbps": 1000})} for c in cfgs],
+            "clients": [dict(c) for c in wifi_clients], "_ip": {}, "_names": {}}
+    mc.BH_SEEN.clear()
+    mc.BH_SEEN.update(bh_seen or {})
+    mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+    return snap, {o["id"]: o for o in snap["nodes"]}
+
+
+class Topology(unittest.TestCase):
+    def test_star_wired(self):
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth2"), (M3, "eth3")],
+                         "M1": [(ONT, "eth0")], "M2": [(ONT, "eth0")], "M3": [(ONT, "eth0")]})
+        self.assertEqual([n[i]["parent"] for i in ("M1", "M2", "M3")], ["ONT"] * 3)
+        self.assertEqual(n["M2"]["backhaul"]["type"], "wired")
+        self.assertEqual(snap["topology"]["id"], "S-E")
+
+    def test_daisy_wired_picks_nearest_bridge(self):
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth1"), (M3, "eth1")],
+                         "M1": [(ONT, "eth0"), (M2, "eth1"), (M3, "eth1")],
+                         "M2": [(ONT, "eth0"), (M1, "eth0"), (M3, "eth1")],
+                         "M3": [(ONT, "eth0"), (M1, "eth0"), (M2, "eth0")]})
+        self.assertEqual((n["M1"]["parent"], n["M2"]["parent"], n["M3"]["parent"]), ("ONT", "M1", "M2"))
+        self.assertEqual(snap["topology"]["shape"], "Daisy")
+
+    def test_wifi_backhaul_from_ont_backhaul_bss_and_hybrid(self):
+        apcli_m3 = "46:5e:82:79:ca:41"      # M3's backhaul STA: locally administered + next MAC (same unit)
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth2"), (M3, "wlan0-vap2")], "M1": [(ONT, "eth0")], "M2": [(ONT, "eth0"), (M3, "rax0")]},
+                        wifi_clients=[{"mac": apcli_m3, "node": "M2", "band": "5G", "rssi": -58, "phyDownMbps": 1201}])
+        self.assertEqual(n["M3"]["parent"], "M2")
+        self.assertEqual(n["M3"]["backhaul"]["type"], "wifi")
+        self.assertEqual(n["M3"]["backhaul"]["rssi"], -58)
+        self.assertFalse(any(c["mac"] == apcli_m3 for c in snap["clients"]), "backhaul STA must not be listed as a client")
+        self.assertEqual(snap["topology"]["id"], "H-X")
+
+    def test_wifi_backhaul_seen_on_ont_vap(self):
+        snap, n = setup({"ONT": [(M1, "eth1")], "M1": [(ONT, "eth0")]},
+                        bh_seen={"ONT": {"46:5e:82:79:c9:11": {"signal": -61, "tx": {"mbps": 864.0}}}})
+        self.assertEqual((n["M2"]["parent"], n["M2"]["backhaul"]["type"], n["M2"]["backhaul"]["rssi"]), ("ONT", "wifi", -61))
+
+    def test_wired_clients_attach_to_nearest_node_and_skip_wifi(self):
+        pc, stb, phone = "00:e0:4c:68:01:02", "3c:52:82:aa:10:20", "a2:4c:06:10:2a:4e"
+        snap, n = setup({"ONT": [(M1, "eth1"), (pc, "eth3"), (stb, "eth1"), (phone, "eth1"), ("01:00:5e:00:00:fb", "eth1")],
+                         "M1": [(ONT, "eth0"), (stb, "eth2"), (phone, "rax0")]},
+                        wifi_clients=[{"mac": phone, "node": "M1", "band": "5G", "rssi": -50}])
+        wired = {c["mac"]: c for c in snap["clients"] if c["medium"] == "ethernet"}
+        self.assertEqual(set(wired), {pc, stb})
+        self.assertEqual((wired[pc]["node"], wired[stb]["node"], wired[stb]["port"]), ("ONT", "M1", "eth2"))
+
+    def test_brctl_fallback(self):
+        sec = {"brports": "eth0 0x1\neth1 0x2\nrax0 0x3", "brmacs": "port no\tmac addr\t\tis local?\tageing timer\n  2\taa:bb:cc:dd:ee:01\tno\t\t 3.21\n  1\taa:bb:cc:dd:ee:02\tyes\t\t 0.00"}
+        self.assertEqual(mc.parse_fdb(sec), [("aa:bb:cc:dd:ee:01", "eth1", False, 3.21), ("aa:bb:cc:dd:ee:02", "eth0", True, 0.0)])
+
+
+class Events(unittest.TestCase):
+    def test_roam_band_steer_topology_and_phone_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            h = hub.Hub({"interval": 5, "logAfterSec": 0.1}, d, demo=True)
+            nodes = lambda m2: [{"id": "ONT", "role": "controller", "online": True, "parent": None},
+                                {"id": "M1", "role": "agent", "online": True, "parent": "ONT", "backhaul": {"type": "wifi"}},
+                                {"id": "M2", "role": "agent", "online": True, "parent": m2, "backhaul": {"type": "wifi"}}]
+            c = lambda node, band, rssi: {"mac": "aa:aa:aa:aa:aa:01", "name": "Pixel", "node": node, "band": band, "rssi": rssi, "medium": "wifi"}
+            h.ingest({"nodes": nodes("ONT"), "clients": [c("ONT", "5G", -72)], "topology": mc.classify(nodes("ONT"))})
+            h.ingest({"nodes": nodes("ONT"), "clients": [c("ONT", "2.4G", -60)], "topology": mc.classify(nodes("ONT"))})
+            h.ingest({"nodes": nodes("M1"), "clients": [c("M1", "5G", -50)], "topology": mc.classify(nodes("M1"))})
+            types = [e["type"] for e in h.events]
+            self.assertIn("BAND_STEER", types)
+            self.assertIn("AP_STEER", types)
+            self.assertIn("TOPOLOGY_CHANGE", types)
+            self.assertEqual(h.snap["clients"][0]["zone"], "GOOD")
+            # phone ping outage: opening event then the same event with its duration -> one event, updated
+            st = {"device": "Moto", "connected": True, "ip": "", "recent": [{"t": hub.now_ms(), "type": "GATEWAY_PING_FAIL", "note": "8.8.8.8"}]}
+            h.phone_status(st)
+            st["recent"][0]["durationMs"] = 23000
+            h.phone_status(st)
+            pf = [e for e in h.events if e["type"] == "GATEWAY_PING_FAIL"]
+            self.assertEqual(len(pf), 1)
+            self.assertEqual(pf[0]["durationMs"], 23000)
+            self.assertTrue(pf[0]["folder"])
+            folder = h.phone_log({"device": "Moto", "event": "GATEWAY_PING_FAIL", "t": st["recent"][0]["t"], "files": {"logcat.txt": "x"}})
+            self.assertEqual(folder, pf[0]["folder"])
+            self.assertTrue((h.session / "events" / folder / "phone_Moto" / "logcat.txt").exists())
+
+    def test_zones(self):
+        self.assertEqual([hub.zone(r) for r in (-55, -60, -65, -75, -85, None)], ["GOOD", "GOOD", "MODERATE", "POOR", "BAD", "NONE"])
+
+
+if __name__ == "__main__":
+    unittest.main()

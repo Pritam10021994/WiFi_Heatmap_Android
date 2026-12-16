@@ -41,6 +41,8 @@ class TestRuntime private constructor(val app: Context) {
     val ux = com.marquis.wifiheatmap.ux.UxEngine(app, link)
     /** Test 4 – ONT boot-up cycle on the phone (Wi-Fi client). */
     val boot = com.marquis.wifiheatmap.boot.BootEngine(app, link)
+    /** Test 6 – live mesh monitor (topology, steering, browsing / VoIP / video KPIs, per-failure logs) with the lab PC hub. */
+    val mesh = com.marquis.wifiheatmap.mesh.MeshEngine(app, link) { ux.labels() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     init {

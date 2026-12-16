@@ -3,5 +3,6 @@
     <files-path name="sessions" path="sessions/" />
     <files-path name="ux" path="ux/" />
     <files-path name="boot" path="boot/" />
+    <files-path name="mesh" path="mesh/" />
     <cache-path name="exports" path="exports/" />
 </paths>

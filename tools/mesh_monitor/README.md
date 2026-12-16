@@ -1,0 +1,84 @@
+# Mesh hub for Test 6 (lab PC)
+
+`mesh_hub.py` runs on the laptop or PC wired to an ONT LAN port. M1, M2 and M3 are bridged to the ONT, so that one machine reaches every node.
+It polls the nodes over SSH with read-only commands, detects the topology, tracks every client, takes the live KPIs and failure logs from the
+test phones running Test 6, and serves the live web map.
+
+## One-time setup
+
+1. Install Python 3.8+ and run `pip install paramiko`.
+2. Copy this folder to the laptop, for example `C:\MeshHub`.
+3. Run `python mesh_hub.py --init`. This writes `lab.json`.
+4. Edit `lab.json`: `ip`, `user` and `password` of each node. Leave `"parent": "auto"` and `"backhaul": "auto"` on the agents and the hub
+   works the topology out by itself (see below). Set them only to force a value.
+   * ONT (Zyxel, mac80211): `"driver": "iw"`, `radios` `wlan1` = 2.4 GHz, `wlan0` = 5 GHz, `backhaulBss` `["wlan0-vap2"]` (hidden EasyMesh backhaul).
+   * Agents (MediaTek): `radios` `ra0` = 2.4 GHz, `rax0` = 5 GHz, `apcli` `["apcli0", "apclix0"]`.
+   * `leases: true` on the node running DHCP (the ONT), so clients get IPs and host names.
+   * `zones`: RSSI ring limits, default good −60, moderate −70, poor −80 dBm (keep them equal to the app's).
+   * `lanPorts` (optional, per node): bridge ports that are Ethernet, if the automatic guess (anything not `ra*`, `rax*`, `apcli*`, `wlan*`, `wds*`, `br*`) is wrong.
+   * `eventCmds` (optional, per node): the commands run when a failure is captured. Defaults below.
+5. Allow TCP 8080 in the laptop's firewall (the phones post to it).
+
+Try the map without any SSH: `python mesh_hub.py --demo`.
+
+## Each run
+
+```
+python mesh_hub.py                 # prints the web-map URL and the Hub URL for the phones
+```
+
+1. Open the printed `http://<laptop>:8080/` in Chrome or Edge.
+2. On each test phone: home → **Mesh live monitor** → *Hub URL* = `http://<laptop>:8080`, pick Star / Daisy / Hybrid, name the units, **Start**.
+3. Use the phones normally, walk between units, change the topology. Every event shows in the timeline; failures get a **logs** link.
+4. Stop on the phones (they save PDF + CSV to `Download`), then `Ctrl+C` the hub. Everything is in `mesh_logs/session_<date>_<time>/`.
+
+Optional video source on the LAN (to keep the internet out of the video KPI): set the app's *Video source* to
+`http://<laptop>:8080/video?bytes={bytes}`.
+
+## How the topology is detected
+
+| Link | Evidence |
+|---|---|
+| Wi-Fi backhaul | the agent's `apcli` link (MediaTek MacTable) points at its uplink's MAC, or the agent's backhaul STA is seen on another node's radio or backhaul BSS (`wlan0-vap2` on the ONT) |
+| Ethernet backhaul | the agent's MACs are learned in another node's bridge table on an Ethernet port. The nearest such node (no other candidate on that port) is the parent, which separates Daisy from Star |
+| Ethernet clients | non-node MACs learned on Ethernet ports (not Wi-Fi clients, not multicast, aged < 120 s), placed on the nearest node |
+
+MACs of one unit are matched by adjacency (bytes 2–5 equal, last byte within 16, locally-administered bit ignored), the same way the app groups radios.
+The shape is **Star** (all agents on the ONT), **Daisy** (a chain) or **Hybrid**, with **E** (all Ethernet), **W** (all Wi-Fi) or **X** (mixed) backhaul,
+for example `S-W`, `D-E`, `H-X`, the IDs of the topology guide. A change of parent, backhaul medium or shape is a `TOPOLOGY_CHANGE` / `BACKHAUL_CHANGE` event.
+
+## Events
+
+| Event | From | Log capture |
+|---|---|---|
+| AP steer, band steer (any client) | hub: a client changes node / band between polls; phone: BSSID change | yes |
+| Wi-Fi client left | hub | yes |
+| Wi-Fi disconnected, gateway / internet ping failure > 20 s, video buffering > 2 s | phone | yes |
+| Topology change, backhaul change, node unreachable | hub | yes |
+| Client joined, Ethernet client joined / left, node back, speed burst, mark | hub / phone | no |
+
+Failures within 5 s of each other share one folder (a roam seen by the hub and by the phone). Each folder holds `event.json`,
+`snapshots_before.jsonl` (60 s), `snapshots_after.jsonl` (15 s), `node_<ID>_now.txt` and `node_<ID>_after.txt` from every node,
+and `phone_<name>/` with the phone's logcat, samples, probes and dumpsys.
+
+Default `eventCmds` (read-only): ONT `date; uptime; dmesg | tail -n 400; logread | tail -n 400; iw dev; iw dev <each> station dump; bridge fdb show; cat /proc/net/arp`;
+agents `date; uptime; dmesg | tail -n 400; logread | tail -n 400; cat /proc/net/arp; brctl showmacs br0; client_db.txt`.
+
+## HTTP endpoints
+
+| | |
+|---|---|
+| `GET /` | web map |
+| `GET /snapshot.json` | nodes, clients, topology, phones, last 300 events |
+| `GET /events.csv` | all events of the session |
+| `GET /files/...` | the session folder (event logs) |
+| `GET /video?bytes=N` | N random bytes (LAN video / speed source) |
+| `POST /phone` | phone status every 2 s (`PhoneStatus` JSON from the app) |
+| `POST /phone/log` | one failure folder from a phone |
+| `POST /mark` | marker in the timeline |
+
+## Collector notes (unchanged from the Mesh Monitor collector)
+
+* The ONT driver gives no per-client byte counters, retries or connected time, and its survey has no `[in use]` mark (matched by frequency).
+* MediaTek `iwpriv <if> show stainfo` prints to the kernel log; the collector writes a marker line to `/dev/kmsg` before each dump. That is the only write.
+* `python mesh_collector.py --parse dmesg.txt` tests the MacTable parser on a saved output. `python -m unittest test_mesh_hub.py` runs the offline tests.

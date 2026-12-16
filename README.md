@@ -120,6 +120,33 @@ Command-line options mirror the app: `-Iterations -OffSeconds -GapSeconds -Conne
 Example: `Run_Test3.bat -Iterations 100 -OffSeconds 10 -OntModel HG8145X6 -OntFirmware V5R021 -Capture`. Preview the report without touching Wi-Fi: `powershell -ExecutionPolicy Bypass -File WiFi_ConnDisc_Test.ps1 -Demo`.
 Notes: RSSI is converted from Windows signal quality (dBm ≈ quality/2 − 100) unless Windows reports RSSI directly; Windows 11 24H2 needs *Location* on for desktop apps to read the SSID; for IPv6 ICMP the DF flag does not apply (IPv6 routers never fragment).
 
+## Test 6 – Mesh live monitor (`Test6_Mesh_Live`, app 1.7.0)
+
+Long-running, automatic check of an ONT + EasyMesh agents (M1, M2, M3) in **Star, Daisy or Hybrid** topology, with Ethernet or Wi-Fi backhaul.
+Two parts work together:
+
+| Part | Runs on | Does |
+|---|---|---|
+| **Test 6 in the app** (home → *Mesh live monitor*) | every test phone | Samples the link every 500 ms; pings the ONT (500 ms) and the internet (1 s); plays an emulated video stream (5 Mb/s, 2 s segments, 10 s buffer); runs a 4-stream speed burst every 10 min; detects band steering, AP steering, Wi-Fi drops, ping outages and buffering; writes a log folder per failure; reports live to the hub |
+| **Hub** [`tools/mesh_monitor/mesh_hub.py`](tools/mesh_monitor/README.md) | the laptop on an ONT LAN port | Polls the ONT and every agent over SSH (read-only), detects the topology and every change of it, lists Wi-Fi **and Ethernet** clients, sees roams / band steers of every client, captures node logs for each failure and serves the live web map |
+
+![Test 6 web map](docs/test6-mesh-map.png)
+
+**Web map** (`http://<laptop>:8080/`): each node has four RSSI rings – **blue** good (≥ −60 dBm), **green** moderate (≥ −70), **yellow** poor (≥ −80), **red** bad – and every Wi-Fi client sits in the ring of its RSSI, joined by a **dashed** line; Ethernet clients hang off a **solid** line. Backhaul links are solid (Ethernet) or dashed (Wi-Fi, coloured by backhaul RSSI). Test phones are diamonds with their KPIs on the right. A banner flags topology changes.
+
+**Failures and their logs.** One folder per event, on the phone (`Download` + Share) and on the hub (`mesh_logs/session_…/events/NNN_TYPE_time_client/`):
+
+| Failure | Rule (editable in the app) | Phone captures | Hub adds |
+|---|---|---|---|
+| Wi-Fi disconnection | link lost | logcat −60 s / +15 s, samples.csv, probes.csv, dumpsys wifi, event.json | `node_<ID>_now.txt` and `_after.txt` from every node (dmesg, logread, station tables, bridge table, ARP), snapshots 60 s before / 15 s after |
+| Ping failure | no reply for > 20 s in a row (gateway or internet), duration recorded | same | same |
+| Video buffering | playback stalled > 2 s | same | same |
+| Band steering / AP steering | BSSID change, graded by the ping gap (≤ 150 ms good, > 500 ms bad) | same | same, plus the roam of every other client the nodes report |
+
+KPIs per phone: gateway and internet RTT, jitter, packet loss, VoIP MOS (ITU-T G.107 E-model), video startup / stalls / buffer, live and burst throughput, time in each RSSI zone and on each node, sticky-client detection. The PDF report gives a PASS / FAIL verdict with reasons.
+
+Phone-only runs work too (leave *Hub URL* blank). Optional one-time grants from a PC: `adb shell pm grant com.marquis.wifiheatmap android.permission.READ_LOGS` (logcat per event) and `… android.permission.DUMP` (dumpsys wifi per event).
+
 ## Master app – controlling 5–10 slave phones
 
 ```
