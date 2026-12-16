@@ -6,7 +6,7 @@ test phones running Test 6, and serves the live web map.
 
 ## One-time setup
 
-1. Install Python 3.8+ and run `pip install paramiko`.
+1. Install Python 3.8+ and run `pip install "paramiko<4"`. Paramiko 4 and later dropped the `ssh-rsa` / `ssh-dss` host keys that older dropbear servers (like the ONT's) offer. If PuTTY is installed, the hub can also log in through its `plink.exe` (automatic fallback; force it with `"ssh": "plink"` on a node).
 2. Copy this folder to the laptop, for example `C:\MeshHub`.
 3. Run `python mesh_hub.py --init`. This writes `lab.json`.
 4. Edit `lab.json`: `ip`, `user` and `password` of each node.
@@ -16,6 +16,7 @@ test phones running Test 6, and serves the live web map.
      `"shell": {"enter": "sh", "password": "<shell password>"}`. The same `shell` block works on any node whose SSH lands in a CLI;
      leave it out where SSH opens a shell directly (the MediaTek agents logged in as `root`).
    * Check the logins before a run: `python mesh_hub.py --test-login` (or `--test-login ONT`). It shows the login steps with the passwords hidden and the output of `id`, `uname -a` and `iw dev`.
+   * Agent IPs unknown? `python mesh_hub.py --find-agents` logs in to the ONT, lists the hosts in its ARP table / DHCP leases and shows which answer SSH.
    * The shell stays open between polls (one login per node, not one per poll). Only read-only commands are sent. Leave `"parent": "auto"` and `"backhaul": "auto"` on the agents and the hub
    works the topology out by itself (see below). Set them only to force a value.
    * ONT (Zyxel, mac80211): `"driver": "iw"`, `radios` `wlan1` = 2.4 GHz, `wlan0` = 5 GHz, `backhaulBss` `["wlan0-vap2"]` (hidden EasyMesh backhaul).

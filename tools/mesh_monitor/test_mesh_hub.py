@@ -125,7 +125,7 @@ class FakeCli:
         return self.out.pop(0).encode()
 
     def send(self, data):
-        line = data.rstrip("\n")
+        line = data.rstrip("\r\n")
         if self.state == "cli":
             if line == "sh":
                 self.state = "pw"; self.out.append("sh\r\nPassword: ")
@@ -157,6 +157,62 @@ class ShellLogin(unittest.TestCase):
     def test_wrong_shell_password(self):
         with self.assertRaises(PermissionError):
             mc.shell_login(FakeCli(), {"enter": "sh", "password": "nope", "timeout": 3})
+
+
+FAKE_PLINK = r"""#!/usr/bin/env python3
+import sys, os
+w = lambda t: (sys.stdout.write(t), sys.stdout.flush())
+w(">")
+state = "cli"
+buf = ""
+while True:
+    c = sys.stdin.read(1)
+    if not c:
+        break
+    if c != "\r":
+        buf += c; continue
+    line, buf = buf, ""
+    if state == "cli":
+        if line == "sh": state = "pw"; w("sh\r\nPassword: ")
+        else: w(line + "\r\n>")
+    elif state == "pw":
+        state = "sh" if line == "secret" else "cli"
+        w("\r\nBusyBox v1.35.0 built-in shell (ash)\r\n~ # " if state == "sh" else "\r\nAccess denied\r\n>")
+    else:
+        if line.startswith("stty"): w("MESHMON# "); continue
+        cmd, mark = line.rsplit("; echo ", 1)
+        w(("Linux OpenWrt 5.10.138 aarch64" if cmd == "uname -a" else "?") + "\r\n" + mark + "\r\nMESHMON# ")
+"""
+
+
+class Plink(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "fake plink is a shebang script")
+    def test_plink_channel_login_and_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            fp = pathlib.Path(d) / "plink"
+            fp.write_text(FAKE_PLINK.replace("/usr/bin/env python3", sys.executable))
+            fp.chmod(0o755)
+            node = mc.Node({"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "x", "ssh": "plink", "plink": str(fp),
+                            "shell": {"enter": "sh", "password": "secret", "timeout": 5}})
+            self.assertEqual(node.run("uname -a").strip(), "Linux OpenWrt 5.10.138 aarch64")
+            self.assertEqual(node.cli, "plink")
+            node.close()
+
+    def test_probe_reads_host_key_types(self):
+        import socket, struct, threading
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        def serve():
+            c, _ = srv.accept()
+            c.recv(100)
+            lists = [b"curve25519-sha256,diffie-hellman-group14-sha1", b"ssh-dss"] + [b"x"] * 8
+            pay = bytes([20]) + b"\0" * 16 + b"".join(struct.pack(">I", len(x)) + x for x in lists) + b"\0" + b"\0\0\0\0"
+            pad = 4
+            c.sendall(b"SSH-2.0-dropbear_2019.78\r\n" + struct.pack(">IB", len(pay) + pad + 1, pad) + pay + b"\0" * pad)
+            c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        r = mc.probe_ssh("127.0.0.1", srv.getsockname()[1])
+        self.assertEqual((r["banner"], r["hostkeys"]), ("SSH-2.0-dropbear_2019.78", ["ssh-dss"]))
+        srv.close()
 
 
 if __name__ == "__main__":

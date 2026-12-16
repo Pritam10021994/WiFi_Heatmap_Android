@@ -26,7 +26,7 @@ Setup:
   python mesh_collector.py                 # starts collecting -> snapshot.json
   python mesh_collector.py --parse dmesg.txt   # test the parser on a saved dmesg output
 """
-import argparse, json, re, sys, time, pathlib, datetime
+import argparse, json, os, queue, re, shutil, socket, struct, subprocess, sys, threading, time, pathlib, datetime
 
 EXAMPLE = {
     "interval": 5,
@@ -287,24 +287,27 @@ def read_until(ch, pattern, timeout, quiet=0.0):
     raise TimeoutError("no prompt after %ss; last output: %r" % (timeout, ANSI.sub("", buf)[-200:]))
 
 
+NL = "\r"   # what a terminal (PuTTY) sends for Enter; the tty turns it into a newline
+
+
 def shell_login(ch, sh):
     """Vendor CLI -> Linux shell, the manual PuTTY steps: after the SSH login (admin) the CLI prompt appears,
     type the enter command ("sh"), answer the shell password, wait for the shell prompt. Returns the login transcript."""
     log = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.6)
     for step in sh.get("before", []):                # optional extra CLI commands before "sh"
-        ch.send(step + "\n"); log += read_until(ch, PROMPT, 10, quiet=0.4)
-    ch.send(sh.get("enter", "sh") + "\n")
+        ch.send(step + NL); log += read_until(ch, PROMPT, 10, quiet=0.4)
+    ch.send(sh.get("enter", "sh") + NL)
     out = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.6)
     log += out
     if PW_PROMPT.search(out.strip().splitlines()[-1] if out.strip() else ""):
-        ch.send(str(sh.get("password", "")) + "\n")
+        ch.send(str(sh.get("password", "")) + NL)
         out = read_until(ch, PROMPT, sh.get("timeout", 10), quiet=0.8)
         log += out.replace(str(sh.get("password", "")), "****") if sh.get("password") else out
         tail = out.strip().splitlines()[-3:] if out.strip() else []
         if any(DENIED.search(x) for x in tail) or (tail and PW_PROMPT.search(tail[-1])):
             raise PermissionError("shell password refused: %r" % "\n".join(tail)[-200:])
     # quiet, predictable shell: no echo, fixed prompt
-    ch.send("stty -echo 2>/dev/null; PS1='MESHMON# '; export PS1\n")
+    ch.send("stty -echo 2>/dev/null; PS1='MESHMON# '; export PS1" + NL)
     read_until(ch, re.compile(r"MESHMON# \s*$"), 8, quiet=0.3)
     return log
 
@@ -312,7 +315,7 @@ def shell_login(ch, sh):
 def shell_run(ch, cmd, timeout=20):
     """Run one command line in the logged-in shell and return its output (up to a unique end marker)."""
     mark = "MMEND%06d" % (int(time.time() * 1000) % 1000000)
-    ch.send("%s; echo %s\n" % (cmd, mark))
+    ch.send("%s; echo %s%s" % (cmd, mark, NL))
     txt = read_until(ch, re.compile(r"(?m)^%s\s*$" % mark), timeout)
     body = re.split(r"(?m)^%s\s*$" % mark, txt)[0]
     lines = body.split("\n")
@@ -321,28 +324,143 @@ def shell_run(ch, cmd, timeout=20):
     return "\n".join(lines)
 
 
+NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}   # no console window per plink call
+
+
+def find_plink(cfg=None):
+    for p in [(cfg or {}).get("plink"), shutil.which("plink"), r"C:\Program Files\PuTTY\plink.exe",
+              r"C:\Program Files (x86)\PuTTY\plink.exe"]:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+class PlinkChannel:
+    """PuTTY plink with a terminal, driven like a paramiko channel (send / recv_ready / recv)."""
+    def __init__(self, argv):
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **NOWIN)
+        self.q, self.seen = queue.Queue(), b""
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        while True:
+            b = self.p.stdout.read(4096)
+            if not b:
+                break
+            self.seen = (self.seen + b)[-2000:]
+            self.q.put(b)
+
+    def recv_ready(self):
+        if self.q.empty() and self.p.poll() is not None:
+            time.sleep(0.2)
+            if self.q.empty():
+                raise EOFError("plink ended: " + ANSI.sub("", self.seen.decode("utf-8", "replace")).strip()[-300:]
+                               + ("  (connect once with PuTTY and accept the host key, or set \"hostkey\" in lab.json)"
+                                  if b"host key" in self.seen.lower() else ""))
+        return not self.q.empty()
+
+    def recv(self, n):
+        out = b""
+        while not self.q.empty() and len(out) < n:
+            out += self.q.get_nowait()
+        return out
+
+    def send(self, s):
+        self.p.stdin.write(s.encode())
+        self.p.stdin.flush()
+
+    def close(self):
+        try:
+            self.p.kill()
+        except OSError:
+            pass
+
+
+def probe_ssh(ip, port=22, timeout=5):
+    """Read the server's SSH banner and its KEXINIT (sent in clear): host key and key exchange algorithms."""
+    s = socket.create_connection((ip, int(port)), timeout)
+    try:
+        s.sendall(b"SSH-2.0-MeshHub_probe\r\n")
+        buf = b""
+        while True:
+            while b"\n" not in buf:
+                buf += s.recv(4096)
+            line, buf = buf.split(b"\n", 1)
+            if line.startswith(b"SSH-"):
+                banner = line.strip().decode("utf-8", "replace"); break
+        while len(buf) < 5:
+            buf += s.recv(4096)
+        plen = struct.unpack(">I", buf[:4])[0]
+        while len(buf) < 4 + plen:
+            buf += s.recv(4096)
+        pay, i, lists = buf[5:4 + plen - buf[4]], 17, []
+        for _ in range(2):
+            n = struct.unpack(">I", pay[i:i + 4])[0]
+            lists.append(pay[i + 4:i + 4 + n].decode()); i += 4 + n
+        return {"banner": banner, "kex": lists[0].split(","), "hostkeys": lists[1].split(",")}
+    finally:
+        s.close()
+
+
 class Node:
     def __init__(self, cfg):
-        import threading
         self.cfg, self.cli, self.prev_net, self.prev_cpu, self.prev_t = cfg, None, None, None, None
         self.prev_sta, self.prev_survey = {}, {}
-        self.ch, self.lock, self.login_log = None, threading.Lock(), ""
+        self.ch, self.lock, self.login_log, self.plink = None, threading.Lock(), "", None
 
     def connect(self):
+        how = self.cfg.get("ssh", "auto")            # auto: paramiko, then PuTTY plink if the key types don't match
+        err = None
+        if how in ("auto", "paramiko"):
+            try:
+                return self._connect_paramiko()
+            except ImportError as e:
+                err = e
+            except Exception as e:
+                if how == "paramiko" or not re.search(r"Incompatible|no acceptable|no matching", str(e), re.I):
+                    raise
+                err = e
+        plink = find_plink(self.cfg)
+        if not plink:
+            raise RuntimeError(f"{err} - this SSH server only offers old key types. Fix: pip install \"paramiko<4\" "
+                               f"(paramiko 4+ dropped ssh-rsa / ssh-dss), or install PuTTY so plink.exe can be used")
+        self.plink = plink
+        sh = self.cfg.get("shell")
+        if sh:
+            self.ch = PlinkChannel(self._plink_argv(tty=True))
+            self.login_log = shell_login(self.ch, sh)
+        self.cli = "plink"
+
+    def _connect_paramiko(self):
         import paramiko
         self.cli = paramiko.SSHClient()
         self.cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.cli.connect(self.cfg["ip"], port=int(self.cfg.get("port", 22)), username=self.cfg.get("user", "root"),
-                         password=self.cfg.get("password") or None, timeout=8,
-                         look_for_keys=not self.cfg.get("password"), allow_agent=False)
+        try:
+            self.cli.connect(self.cfg["ip"], port=int(self.cfg.get("port", 22)), username=self.cfg.get("user", "root"),
+                             password=self.cfg.get("password") or None, timeout=8,
+                             look_for_keys=not self.cfg.get("password"), allow_agent=False)
+        except Exception:
+            self.cli = None
+            raise
         sh = self.cfg.get("shell")
         if sh:
             self.ch = self.cli.invoke_shell(width=4000, height=200)
             self.login_log = shell_login(self.ch, sh)
 
+    def _plink_argv(self, tty, cmd=None):
+        a = [self.plink, "-ssh", "-batch", "-no-antispoof", "-P", str(self.cfg.get("port", 22)), "-l", self.cfg.get("user", "root")]
+        if self.cfg.get("password"):
+            a += ["-pw", str(self.cfg["password"])]
+        if self.cfg.get("hostkey"):
+            a += ["-hostkey", self.cfg["hostkey"]]
+        a += ["-t"] if tty else ["-T"]
+        return a + [self.cfg["ip"]] + ([cmd] if cmd else [])
+
     def close(self):
         try:
-            if self.cli:
+            if self.ch is not None and hasattr(self.ch, "close"):
+                self.ch.close()
+            if self.cli not in (None, "plink"):
                 self.cli.close()
         finally:
             self.cli, self.ch = None, None
@@ -354,6 +472,12 @@ class Node:
                     self.connect()
                 if self.ch is not None:
                     return shell_run(self.ch, cmd, timeout)
+                if self.cli == "plink":
+                    r = subprocess.run(self._plink_argv(False, cmd), capture_output=True, timeout=timeout, **NOWIN)
+                    out = r.stdout.decode("utf-8", "replace")
+                    if r.returncode and not out.strip():
+                        raise RuntimeError("plink: " + r.stderr.decode("utf-8", "replace").strip()[-300:])
+                    return out
                 _, so, _ = self.cli.exec_command(cmd, timeout=timeout)
                 return so.read().decode("utf-8", "replace")
             except Exception:

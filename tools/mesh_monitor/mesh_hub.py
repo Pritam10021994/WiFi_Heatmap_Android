@@ -509,6 +509,40 @@ def lan_ips():
     return sorted(ips) or ["<this-PC-IP>"]
 
 
+def find_agents(cfg):
+    """Log in to the ONT, read its ARP table and DHCP leases, then try SSH (port 22) on every LAN host from this PC."""
+    root = next(n for n in cfg["nodes"] if mc.is_root(n))
+    node = mc.Node(root)
+    try:
+        txt = node.run("cat /proc/net/arp; echo ===LEASES; cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases 2>/dev/null")
+    finally:
+        node.close()
+    arp, leases = txt.split("===LEASES", 1) if "===LEASES" in txt else (txt, "")
+    names = {}
+    for line in leases.splitlines():
+        f = line.split()
+        if len(f) >= 4 and mc.MAC.match(f[1]):
+            names[f[2]] = (f[1].lower(), f[3])
+    hosts = {}
+    for line in arp.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 6 and mc.MAC.match(f[3]) and f[3] != "00:00:00:00:00:00" and f[0] != root["ip"]:
+            hosts[f[0]] = (f[3].lower(), names.get(f[0], ("", ""))[1], f[5])
+    for ip, (mac, nm) in names.items():
+        hosts.setdefault(ip, (mac, nm, "?"))
+    print(f"{len(hosts)} hosts known to the ONT. Trying SSH on each (agents answer on port 22):")
+    for ip in sorted(hosts, key=lambda x: [int(p) for p in x.split(".")] if x.replace(".", "").isdigit() else [999]):
+        mac, nm, dev = hosts[ip]
+        try:
+            pr = mc.probe_ssh(ip, 22, timeout=2)
+            ssh = f"SSH  {pr['banner']}  keys: {', '.join(pr['hostkeys'])}"
+        except Exception:
+            ssh = "-"
+        print(f"  {ip:15} {mac}  {nm or '':20} via {dev:8} {ssh}")
+    print("Put the IPs that answer SSH (your M1, M2, M3) into lab.json.")
+    return 0
+
+
 def test_login(cfg, which):
     ok = True
     for n in cfg["nodes"]:
@@ -519,13 +553,25 @@ def test_login(cfg, which):
               + (f"  then '{n['shell'].get('enter', 'sh')}' + shell password" if n.get("shell") else ""))
         try:
             out = node.run("id; uname -a; cat /proc/uptime; iw dev 2>/dev/null | head -n 30; ls /sys/class/net")
+            print("--- connected with " + ("PuTTY plink" if node.cli == "plink" else "paramiko"))
             if node.login_log:
                 print("--- login steps (password hidden)\n" + node.login_log.strip()[-1500:])
             print("--- shell output\n" + out.strip())
             print(f"===== {n['id']}: OK\n")
         except Exception as e:
             ok = False
-            print(f"===== {n['id']}: FAILED - {type(e).__name__}: {e}\n")
+            print(f"===== {n['id']}: FAILED - {type(e).__name__}: {e}")
+            try:
+                pr = mc.probe_ssh(n["ip"], n.get("port", 22))
+                print(f"      server {pr['banner']}, host key types: {', '.join(pr['hostkeys'])}")
+            except Exception as pe:
+                print(f"      SSH port not reachable ({type(pe).__name__}: {pe}) - check the IP, cable / Wi-Fi and that SSH is enabled")
+            try:
+                import paramiko
+                print(f"      paramiko {paramiko.__version__}; PuTTY plink: {mc.find_plink(n) or 'not found'}")
+            except ImportError:
+                print(f"      paramiko not installed; PuTTY plink: {mc.find_plink(n) or 'not found'}")
+            print()
         finally:
             node.close()
     return 0 if ok else 1
@@ -545,6 +591,7 @@ def main():
     ap.add_argument("--logs", default="mesh_logs", help="folder for sessions, events and logs")
     ap.add_argument("--test-login", nargs="?", const="all", metavar="NODE_ID",
                     help="log in to each node (or one), show the login steps and a few read-only commands, then exit")
+    ap.add_argument("--find-agents", action="store_true", help="list the LAN hosts the ONT knows and which of them answer SSH, then exit")
     a = ap.parse_args()
     if a.init:
         ex = dict(mc.EXAMPLE, zones=ZONES, logAfterSec=15)
@@ -557,10 +604,16 @@ def main():
         if not pathlib.Path(a.config).exists():
             sys.exit(f"{a.config} not found - run: python mesh_hub.py --init   (or try --demo)")
         try:
-            import paramiko  # noqa: F401
+            import paramiko
+            if int(paramiko.__version__.split(".")[0]) >= 4 and not mc.find_plink():
+                print(f"Note: paramiko {paramiko.__version__} cannot talk to SSH servers that only offer ssh-rsa / ssh-dss keys "
+                      f"(older dropbear). If a login fails with 'no acceptable host key', run:  pip install \"paramiko<4\"")
         except ImportError:
-            sys.exit("paramiko is missing: run  pip install paramiko")
+            if not mc.find_plink():
+                sys.exit('paramiko is missing: run  pip install "paramiko<4"   (or install PuTTY for plink)')
         cfg = json.loads(pathlib.Path(a.config).read_text())
+    if a.find_agents:
+        return find_agents(cfg)
     if a.test_login:
         return test_login(cfg, a.test_login)
     hub = Hub(cfg, a.logs, demo=a.demo)

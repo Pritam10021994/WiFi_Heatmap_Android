@@ -24,6 +24,8 @@ Needs: Python 3.8 or newer (python.org, tick "Add python.exe to PATH" when insta
          M1/M2/M3 : IP, user, password of each AP
        save, and run Run_Live_Lab.bat again
      - to check only the logins: python mesh_hub.py --test-login
+     - to find the IPs of M1/M2/M3: python mesh_hub.py --find-agents
+     - "no acceptable host key": run  pip install "paramiko<4"  (the .bat does it)
      - it installs paramiko (SSH library) and starts the hub
    On each test phone: app -> Mesh live monitor -> Hub URL = the address the
    hub prints (http://<laptop IP>:8080), then Start.

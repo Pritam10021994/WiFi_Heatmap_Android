@@ -10,7 +10,7 @@ if not exist lab.json (
   pause
   exit /b
 )
-%PY% -m pip install --quiet paramiko
+%PY% -m pip install --quiet "paramiko>=3.4,<4"
 start "" cmd /c "timeout /t 4 >nul & start http://localhost:8080/"
 %PY% mesh_hub.py
 pause
