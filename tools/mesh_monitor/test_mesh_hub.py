@@ -275,5 +275,21 @@ class Controller(unittest.TestCase):
         self.assertEqual(snap["topology"]["id"], "S-W")
 
 
+    def test_unreachable_lab_node_filled_from_controller_by_ip(self):
+        j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20",
+             "station_info": [{"mac_address": "aabbccddee01", "rssi": -52}]}]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"}, {"id": "M1", "ip": "192.168.1.20", "parent": "auto"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None},
+                          {"id": "M1", "ip": "192.168.1.20", "role": "agent", "online": False, "parent": "auto"}], "clients": [], "_ip": {}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual(len(snap["nodes"]), 2)
+        self.assertTrue(n["M1"]["online"])
+        self.assertEqual(n["M1"]["parent"], "ONT")
+        self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("M1", -52)])
+
+
 if __name__ == "__main__":
     unittest.main()

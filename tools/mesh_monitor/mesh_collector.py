@@ -261,7 +261,7 @@ def common_cmds(n):
               "echo '===MM fdb'", "bridge fdb show 2>/dev/null",
               "echo '===MM brmacs'", "brctl showmacs br0 2>/dev/null; brctl showmacs br-lan 2>/dev/null",
               "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"]
-    if n.get("rtkmap"):   # Realtek EasyMesh controller files (read only)
+    if n.get("rtkmap", n.get("driver") == "iw" and is_root(n)):   # Realtek EasyMesh controller files (read only)
         parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null",
                   "echo '===MM meshlog'", "tail -n 300 /tmp/log/meshlog 2>/dev/null",
                   "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null"]
@@ -694,8 +694,12 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
     snap["controller"] = {"agents": max(0, len(topo["devices"]) - 1), "status": (sec.get("mapstatus") or "").strip()}
     have = {c["mac"] for c in snap["clients"]}
     ids, res = {}, {}
+    by_ip = {c.get("ip"): i for i, c in cfgs.items() if c.get("ip")}
     for d in topo["devices"]:
-        nid = root if d["depth"] == 0 else mac_owner(d["mac"], node_macs)
+        nid = root if d["depth"] == 0 else (mac_owner(d["mac"], node_macs) or by_ip.get(d["ip"]))
+        if d["depth"] and nid and nid in outs and not outs[nid].get("online"):
+            outs[nid].update(online=True, viaController=True, error=None, macs=[d["mac"]])   # in lab.json but no SSH
+            node_macs.setdefault(nid, set()).add(d["mac"])
         if d["depth"] and not nid:                       # agent not in lab.json: draw it from the controller's data
             nid = d["name"] or "Agent-" + d["mac"][-5:].replace(":", "")
             snap["nodes"].append({"id": nid, "ip": d["ip"], "role": "agent", "parent": None, "online": True, "radios": [],

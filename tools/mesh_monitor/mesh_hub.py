@@ -464,6 +464,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
         if u.path == "/snapshot.json":
             return self._send(200, json.dumps(self.hub.view()))
+        if u.path == "/raw.txt":   # last collector output per node, for troubleshooting
+            txt = "\n".join(f"########## {nid}\n" + "\n".join(f"===== {k}\n{v}" for k, v in sec.items()) for nid, sec in self.hub.raw.items())
+            return self._send(200, txt or "no poll yet", "text/plain; charset=utf-8")
         if u.path == "/events.csv":
             cols = ["t", "time", "type", "label", "source", "node", "client", "mac", "from", "to", "rssi", "durationMs", "note", "folder"]
             rows = [",".join(cols)]
