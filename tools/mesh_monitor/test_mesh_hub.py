@@ -307,6 +307,13 @@ class Controller(unittest.TestCase):
         self.assertEqual((cl["e8:6a:64:9e:1b:60"]["node"], cl["e8:6a:64:9e:1b:60"]["medium"]), ("ONT", "ethernet"))
         self.assertEqual(snap["topology"]["id"], "S-W")
 
+    def test_topology_file_without_newline_does_not_eat_next_section(self):
+        """The ONT's topology_json has no final newline, so the next marker lands on the same line (bug seen in the lab)."""
+        sec = mc.sections('===MM meshtopo\n{"mac_address":"909f225c2a58","child_devices":[]}===MM meshlog\nLINE1\n===MM mapstatus\n{"m2_status": 5 }===MM netdev\nX')
+        self.assertEqual(sorted(sec), ["mapstatus", "meshlog", "meshtopo", "netdev"])
+        self.assertTrue(rtkmap.parse_topology(sec["meshtopo"])["raw_ok"])
+        self.assertEqual(sec["meshlog"], "LINE1")
+
     def test_unreachable_lab_node_filled_from_controller_by_ip(self):
         j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20",
              "station_info": [{"mac_address": "aabbccddee01", "rssi": -52}]}]}

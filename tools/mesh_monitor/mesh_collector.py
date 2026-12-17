@@ -137,6 +137,8 @@ def parse_cpu(text):
 
 
 def sections(text):
+    # a file without a final newline (the ONT's /tmp/topology_json) glues the next marker to its last line: split it off
+    text = re.sub(r"(?<!^)(?<!\n)===MM ", "\n===MM ", text)
     out, cur = {}, None
     for line in text.splitlines():
         if line.startswith("===MM "):
@@ -262,9 +264,9 @@ def common_cmds(n):
               "echo '===MM brmacs'", "brctl showmacs br0 2>/dev/null; brctl showmacs br-lan 2>/dev/null",
               "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"]
     if n.get("rtkmap", n.get("driver") == "iw" and is_root(n)):   # Realtek EasyMesh controller files (read only)
-        parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null",
+        parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null; echo",
                   "echo '===MM meshlog'", "tail -n 300 /tmp/log/meshlog 2>/dev/null",
-                  "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null"]
+                  "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null; echo"]
     if n.get("leases"):
         parts += ["echo '===MM leases'",
                   "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null"]
@@ -493,10 +495,16 @@ class Node:
                 raise
 
     def poll(self):
+        # a node that can't be reached is retried every 60 s, not every poll, so it doesn't slow the others down
+        if getattr(self, "fail_until", 0) > time.time():
+            return {"error": self.last_error + " (retry in %d s)" % (self.fail_until - time.time())}
         try:
             text = self.run(node_cmd(self.cfg))
+            self.fail_until = 0
         except Exception as e:
-            return {"error": f"{type(e).__name__}: {e}"}
+            self.last_error = f"{type(e).__name__}: {e}"
+            self.fail_until = time.time() + self.cfg.get("retrySec", 60)
+            return {"error": self.last_error}
         return sections(text)
 
 

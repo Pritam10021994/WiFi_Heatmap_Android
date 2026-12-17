@@ -92,7 +92,8 @@ def _band(st):
 def parse_topology(text):
     """-> {"devices": [{mac, ip, name, parent, depth, stations: [...], lan: [macs], backhaul: {...}}], "raw_ok": bool}"""
     try:
-        root = json.loads(text)
+        t = (text or "").strip()
+        root = json.JSONDecoder().raw_decode(t[t.index("{"):])[0]   # ignore anything printed after the JSON
     except (ValueError, TypeError):
         return {"devices": [], "raw_ok": False}
     out = []
