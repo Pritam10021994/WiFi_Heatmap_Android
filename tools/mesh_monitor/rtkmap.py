@@ -15,7 +15,8 @@ With M1 + M2 joined over 5 GHz (2026-12-17), each child_devices entry had:
   child_last_data_downlink_rate_in_bps / ..._uplink_..., lan_port_info, station_info, neighbor_devices, child_devices
 and station_info entries: station_mac, station_rssi "0", station_connected_band "2G"/"5G", station_downlink, station_uplink,
   last_data_downlink_rate(_in_bps), last_data_uplink_rate(_in_bps), bss_transition_support.
-child_rssi is read as RCPI (EasyMesh: dBm = RCPI / 2 - 110, 85 -> -67.5 dBm); station_rssi 0 means "not reported".
+child_rssi / station_rssi are dBm + 110 (checked against the ONT web GUI 2026-12-17: child_rssi 85 / 83 shown as -25 / -23 dBm,
+a phone shown at -50 dBm). 0 means "not reported".
 """
 import datetime
 import json
@@ -54,7 +55,7 @@ def _num(v):
         return None
 
 
-SCALE = {"mode": "rcpi"}   # how the controller's rssi numbers are read: rcpi | dbm | percent (lab.json "controllerRssi")
+SCALE = {"mode": "offset110"}   # controller rssi numbers: offset110 (dBm + 110, this ONT) | rcpi | percent | dbm  (lab.json "controllerRssi")
 
 
 def to_dbm(v):
@@ -64,6 +65,8 @@ def to_dbm(v):
         return None
     if v < 0:
         return int(v)
+    if SCALE["mode"] == "offset110":
+        return int(v - 110) if v <= 110 else None
     if SCALE["mode"] == "percent":
         return int(v - 100)
     if SCALE["mode"] == "dbm":

@@ -654,7 +654,7 @@ def main():
         return find_agents(cfg)
     if a.test_login:
         return test_login(cfg, a.test_login)
-    rtkmap.SCALE["mode"] = cfg.get("controllerRssi", "rcpi")
+    rtkmap.SCALE["mode"] = cfg.get("controllerRssi", "offset110")
     hub = Hub(cfg, a.logs, demo=a.demo)
     Handler.hub = hub
     threading.Thread(target=hub.loop, daemon=True).start()

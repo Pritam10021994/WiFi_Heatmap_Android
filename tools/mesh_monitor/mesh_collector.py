@@ -269,7 +269,8 @@ def common_cmds(n):
                   "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null; echo"]
     if n.get("leases"):
         parts += ["echo '===MM leases'",
-                  "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null"]
+                  "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null",
+                  "echo '===MM leasesjson'", "ubus call luci-rpc getDHCPLeases 2>/dev/null; echo"]
     return parts
 
 
@@ -524,6 +525,19 @@ def build(cfg, nodes, raw):
                 ipmap.setdefault(f[1].lower(), f[2])
                 if f[3] != "*":
                     names[f[1].lower()] = f[3]
+    for s in raw.values():   # OpenWrt: host names the ONT's own GUI shows
+        try:
+            t = (s.get("leasesjson") or "").strip()
+            j = json.JSONDecoder().raw_decode(t[t.index("{"):])[0] if "{" in t else {}
+        except ValueError:
+            j = {}
+        for l in (j.get("dhcp_leases") or []) + (j.get("dhcp6_leases") or []):
+            m = (l.get("macaddr") or "").lower()
+            if MAC.match(m):
+                if l.get("ipaddr"):
+                    ipmap.setdefault(m, l["ipaddr"])
+                if l.get("hostname"):
+                    names.setdefault(m, l["hostname"])
     snap["_ip"], snap["_names"] = ipmap, names
     for node in nodes:
         n, s = node.cfg, raw[node.cfg["id"]]

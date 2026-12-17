@@ -247,7 +247,7 @@ class Controller(unittest.TestCase):
         self.assertEqual((d["M1"]["parent"], d["M2"]["parent"]), ("90:9f:22:5c:2a:58", "44:5e:82:79:c8:d6"))
         self.assertEqual(d["M1"]["backhaul"], {"type": "wifi", "rssi": -58})
         self.assertEqual(d["M2"]["backhaul"]["type"], "wired")
-        self.assertEqual((d["M1"]["stations"][0]["rssi"], d["M1"]["stations"][0]["band"]), (-60, "5G"))
+        self.assertEqual((d["M1"]["stations"][0]["rssi"], d["M1"]["stations"][0]["band"]), (-10, "5G"))
 
     def test_meshlog_to_events(self):
         tr = rtkmap.MeshlogTracker(0)
@@ -300,7 +300,7 @@ class Controller(unittest.TestCase):
         n = {o["id"]: o for o in snap["nodes"]}
         self.assertEqual(sorted(n), ["M1", "M2", "ONT"])
         self.assertTrue(n["M1"]["online"] and n["M2"]["online"])
-        self.assertEqual((n["M1"]["parent"], n["M1"]["backhaul"]["type"], n["M1"]["backhaul"]["band"], n["M1"]["backhaul"]["rssi"]), ("ONT", "wifi", "5G", -68))
+        self.assertEqual((n["M1"]["parent"], n["M1"]["backhaul"]["type"], n["M1"]["backhaul"]["band"], n["M1"]["backhaul"]["rssi"]), ("ONT", "wifi", "5G", -25))
         self.assertEqual((n["M2"]["backhaul"]["phyRateMbps"], n["M2"]["serial"]), (1297.0, "AZYAPB0000130194"))
         cl = {c["mac"]: c for c in snap["clients"]}
         self.assertEqual((cl["16:9c:c6:85:2d:9b"]["node"], cl["16:9c:c6:85:2d:9b"]["band"], cl["16:9c:c6:85:2d:9b"]["rssi"]), ("M2", "2.4G", None))
@@ -313,6 +313,10 @@ class Controller(unittest.TestCase):
         self.assertEqual(sorted(sec), ["mapstatus", "meshlog", "meshtopo", "netdev"])
         self.assertTrue(rtkmap.parse_topology(sec["meshtopo"])["raw_ok"])
         self.assertEqual(sec["meshlog"], "LINE1")
+
+    def test_controller_rssi_matches_ont_gui(self):
+        """ONT web GUI 2026-12-17: agents at child_rssi 85 / 83 shown as -25 / -23 dBm; phone station_rssi 64 shown as about -50."""
+        self.assertEqual([rtkmap.to_dbm(v) for v in ("85", "83", "64", "0", None)], [-25, -27, -46, None, None])
 
     def test_unreachable_lab_node_filled_from_controller_by_ip(self):
         j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20",

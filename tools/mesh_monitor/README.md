@@ -60,10 +60,9 @@ New event types: **Steering request** (BTM accepted), **Steering request rejecte
 Steers seen in the controller log are not reported a second time from the poll-to-poll comparison.
 Each failure folder also gets the last 200 meshlog lines, `topology_json` and the tail of `easymesh_log.txt` from the ONT.
 Field names were checked on the lab ONT with M1 + M2 joined (2026-12-17): per agent `mac_address`, `serial_number`, `model_name`, `child_band`,
-`child_rssi` (read as RCPI: dBm = value / 2 − 110, so 85 → −68 dBm; set `"controllerRssi": "percent"` or `"dbm"` in lab.json if your APs show otherwise),
+`child_rssi` (dBm + 110: 85 → −25 dBm, matching the ONT's own *Show AP Details* page; other scales: `"controllerRssi": "rcpi" | "percent" | "dbm"` in lab.json),
 `child_downlink` / `child_uplink` (backhaul PHY) and `child_last_data_*_in_bps` (backhaul traffic); per client `station_mac`,
-`station_connected_band`, `last_data_*_in_bps`. The controller gives **no client RSSI** (`station_rssi` is 0): clients of agents the hub cannot log in to
-are drawn grey on the outer ring; a Test 6 phone still shows its own RSSI.
+`station_connected_band`, `last_data_*_in_bps`. `station_rssi` (same scale) is 0 for clients the controller has no measurement for yet; those are drawn grey on the outer ring until it reports one.
 The controller gives agents no IP (`"UNKNOWN"`), so tell the hub which agent is which by MAC: `"mac": "30:bd:13:69:1b:98"` on M1 in lab.json.
 `--find-agents` prints each agent's MAC, model and serial number (the serial is on the AP's label).
 
