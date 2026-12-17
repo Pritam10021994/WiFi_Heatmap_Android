@@ -549,7 +549,12 @@ def find_agents(cfg):
         ag = [d for d in topo["devices"] if d["depth"]]
         print(f"EasyMesh controller on the ONT reports {len(ag)} agent(s)" + (":" if ag else " (none joined right now)."))
         for d in ag:
-            print(f"  agent {d['mac']}  IP {d['ip'] or '?'}  {d['name']}  parent {d['parent']}  {len(d['stations'])} clients")
+            bh = d["backhaul"]
+            print(f"  agent MAC {d['mac']}  {d['model']} serial {d['serial']}  parent {d['parent']}  "
+                  f"backhaul {bh.get('type', '?')} {bh.get('band', '')} {bh.get('rssi', '')} dBm  {len(d['stations'])} clients"
+                  + (f"  IP {d['ip']}" if d["ip"] else ""))
+        if ag:
+            print('Name them in lab.json:  {"id": "M1", "mac": "<agent MAC>", "ip": "<IP if you know it>", ...}')
     arp, leases = txt.split("===LEASES", 1) if "===LEASES" in txt else (txt, "")
     names = {}
     for line in leases.splitlines():
@@ -649,6 +654,7 @@ def main():
         return find_agents(cfg)
     if a.test_login:
         return test_login(cfg, a.test_login)
+    rtkmap.SCALE["mode"] = cfg.get("controllerRssi", "rcpi")
     hub = Hub(cfg, a.logs, demo=a.demo)
     Handler.hub = hub
     threading.Thread(target=hub.loop, daemon=True).start()

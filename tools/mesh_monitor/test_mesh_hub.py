@@ -270,10 +270,42 @@ class Controller(unittest.TestCase):
         mc.BH_SEEN.clear()
         mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
         n = {o["id"]: o for o in snap["nodes"]}
-        self.assertEqual((n["M1"]["parent"], n["M1"]["backhaul"]["type"]), ("ONT", "wifi"))
-        self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("M1", -66)])
+        self.assertEqual((n["Agent-C8D6"]["parent"], n["Agent-C8D6"]["backhaul"]["type"]), ("ONT", "wifi"))
+        self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("Agent-C8D6", -66)])
         self.assertEqual(snap["topology"]["id"], "S-W")
 
+
+    def test_real_two_agents_from_lab(self):
+        """topology_json from the lab ONT with M1 + M2 joined over 5 GHz (2026-12-17)."""
+        child = lambda mac, serial, rssi, dn, up, sta: {"device_name": "EZMSDeivce", "manufacturer": "ZyXEL Communications Corp.", "model_name": "AAP4221ZY",
+            "serial_number": serial, "software_version": "AAP4221ZY_R_1.12_dbg", "ip_addr": "UNKNOWN", "mac_address": mac, "child_rssi": rssi,
+            "child_band": "5G", "child_downlink": dn, "child_uplink": up, "child_last_data_downlink_rate_in_bps": "18022",
+            "child_last_data_uplink_rate_in_bps": "1058406", "lan_port_info": [], "station_info": sta, "neighbor_devices": [], "child_devices": []}
+        sta = lambda m, b: {"station_mac": m, "station_rssi": "0", "station_connected_band": b, "station_downlink": "0", "station_uplink": "0",
+                            "last_data_downlink_rate": "0", "last_data_uplink_rate": "0", "last_data_downlink_rate_in_bps": "0",
+                            "last_data_uplink_rate_in_bps": "0", "bss_transition_support": "1"}
+        j = {"device_name": "", "serial_number": "00000000", "software_version": "V4.1", "ip_addr": "192.168.1.1", "mac_address": "909f225c2a58",
+             "lan_port_info": [{"Non_1905_neighbour_mac_address": "e86a649e1b60"}], "station_info": [],
+             "neighbor_devices": [{"neighbor_mac": "30bd13691b98", "neighbor_name": "EZMSDeivce", "neighbor_rssi": "85", "neighbor_band": "5G"}],
+             "child_devices": [child("30bd13691b98", "ATAAPBBF00000145", "85", "1081", "2162", []),
+                               child("3015775a4b0c", "AZYAPB0000130194", "83", "1297", "576", [sta("169cc6852d9b", "2G"), sta("4a83d249f1d1", "5G")])]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"},
+                {"id": "M1", "ip": "192.168.1.2", "mac": "30:bd:13:69:1b:98", "parent": "auto"},
+                {"id": "M2", "ip": "192.168.1.3", "mac": "30:15:77:5a:4b:0c", "parent": "auto"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}, "M2": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None}] +
+                         [{"id": i, "ip": "x", "role": "agent", "online": False, "parent": "auto"} for i in ("M1", "M2")], "clients": [], "_ip": {}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual(sorted(n), ["M1", "M2", "ONT"])
+        self.assertTrue(n["M1"]["online"] and n["M2"]["online"])
+        self.assertEqual((n["M1"]["parent"], n["M1"]["backhaul"]["type"], n["M1"]["backhaul"]["band"], n["M1"]["backhaul"]["rssi"]), ("ONT", "wifi", "5G", -68))
+        self.assertEqual((n["M2"]["backhaul"]["phyRateMbps"], n["M2"]["serial"]), (1297.0, "AZYAPB0000130194"))
+        cl = {c["mac"]: c for c in snap["clients"]}
+        self.assertEqual((cl["16:9c:c6:85:2d:9b"]["node"], cl["16:9c:c6:85:2d:9b"]["band"], cl["16:9c:c6:85:2d:9b"]["rssi"]), ("M2", "2.4G", None))
+        self.assertEqual((cl["e8:6a:64:9e:1b:60"]["node"], cl["e8:6a:64:9e:1b:60"]["medium"]), ("ONT", "ethernet"))
+        self.assertEqual(snap["topology"]["id"], "S-W")
 
     def test_unreachable_lab_node_filled_from_controller_by_ip(self):
         j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20",

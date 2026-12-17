@@ -701,13 +701,16 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
             outs[nid].update(online=True, viaController=True, error=None, macs=[d["mac"]])   # in lab.json but no SSH
             node_macs.setdefault(nid, set()).add(d["mac"])
         if d["depth"] and not nid:                       # agent not in lab.json: draw it from the controller's data
-            nid = d["name"] or "Agent-" + d["mac"][-5:].replace(":", "")
-            snap["nodes"].append({"id": nid, "ip": d["ip"], "role": "agent", "parent": None, "online": True, "radios": [],
-                                  "viaController": True, "macs": [d["mac"]], "driver": "controller"})
+            nid = "Agent-" + d["mac"][-5:].replace(":", "").upper()
+            snap["nodes"].append({"id": nid, "ip": d["ip"] or snap.get("_ip", {}).get(d["mac"], ""), "role": "agent", "parent": None,
+                                  "online": True, "radios": [], "viaController": True, "macs": [d["mac"]], "driver": "controller"})
             outs[nid] = snap["nodes"][-1]
             node_macs[nid] = {d["mac"]}
         ids[d["mac"]] = nid
         if d["depth"]:
+            outs[nid].update(model=d.get("model"), serial=d.get("serial"), alMac=d["mac"], firmware=d.get("version"))
+            if outs[nid].get("viaController") and d["backhaul"].get("downMbps") is not None:
+                outs[nid]["servedDownMbps"], outs[nid]["servedUpMbps"] = d["backhaul"]["downMbps"], d["backhaul"]["upMbps"]
             res[nid] = (ids.get(d["parent"], root), d["backhaul"])
             if outs[nid].get("viaController"):
                 outs[nid]["parent"] = res[nid][0]
@@ -720,6 +723,7 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
             have.add(st["mac"])
             snap["clients"].append({"mac": st["mac"], "node": nid, "band": st["band"], "rssi": st["rssi"], "bssid": st["bssid"],
                                     "phyDownMbps": st["phyDownMbps"], "phyUpMbps": st["phyUpMbps"], "connectedS": st["connectedS"],
+                                    "downMbps": st.get("downMbps"), "upMbps": st.get("upMbps"), "btm": st.get("btm"),
                                     "ip": snap.get("_ip", {}).get(st["mac"], ""), "name": snap.get("_names", {}).get(st["mac"], ""),
                                     "medium": "wifi", "via": "controller"})
         for m in d["lan"]:
@@ -736,14 +740,14 @@ def resolve_topology(cfg, nodes, raw, snap):
     cfgs = {x.cfg["id"]: x.cfg for x in nodes}
     root = next((o["id"] for o in snap["nodes"] if o["role"] == "controller"), None)
     node_macs, fdbs = {}, {}
+    for nid, c in cfgs.items():   # MACs given in lab.json count even when the node can't be reached
+        node_macs[nid] = {m.lower() for m in ([c.get("mac")] if c.get("mac") else []) + list(c.get("macs", [])) + ([c["bstaMac"]] if c.get("bstaMac") else [])}
     for nid, sec in raw.items():
         if "error" in sec:
             continue
         ifs = parse_ifaddr(sec.get("ifaddr"))
         outs[nid]["macs"] = sorted(set(ifs.values()))
-        node_macs[nid] = set(ifs.values()) | ({cfgs[nid]["bstaMac"].lower()} if cfgs[nid].get("bstaMac") else set())
-        for m in cfgs[nid].get("macs", []):
-            node_macs[nid].add(m.lower())
+        node_macs[nid] |= set(ifs.values())
         fdbs[nid] = parse_fdb(sec)
     # Wi-Fi "clients" that are really other nodes = Wi-Fi backhaul links
     bh_sta = {}

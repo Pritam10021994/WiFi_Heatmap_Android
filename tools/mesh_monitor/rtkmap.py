@@ -9,7 +9,13 @@ Seen on the lab ONT 2026-12-17 (no agent joined then):
   {"device_name":"","serial_number":"00000000","software_version":"V4.1","ip_addr":"192.168.1.1",
    "mac_address":"909f225c2a58","lan_port_info":[{"Non_1905_neighbour_mac_address":"e86a649e1b60"}],
    "station_info":[],"neighbor_devices":[],"child_devices":[]}
-The keys inside station_info / child_devices entries were not seen yet, so the parser accepts the usual names.
+With M1 + M2 joined over 5 GHz (2026-12-17), each child_devices entry had:
+  device_name "EZMSDeivce", manufacturer, model_name "AAP4221ZY", serial_number, software_version, ip_addr "UNKNOWN",
+  mac_address, child_rssi "85", child_band "5G", child_downlink "1081" / child_uplink "2162" (PHY Mb/s),
+  child_last_data_downlink_rate_in_bps / ..._uplink_..., lan_port_info, station_info, neighbor_devices, child_devices
+and station_info entries: station_mac, station_rssi "0", station_connected_band "2G"/"5G", station_downlink, station_uplink,
+  last_data_downlink_rate(_in_bps), last_data_uplink_rate(_in_bps), bss_transition_support.
+child_rssi is read as RCPI (EasyMesh: dBm = RCPI / 2 - 110, 85 -> -67.5 dBm); station_rssi 0 means "not reported".
 """
 import datetime
 import json
@@ -48,23 +54,37 @@ def _num(v):
         return None
 
 
+SCALE = {"mode": "rcpi"}   # how the controller's rssi numbers are read: rcpi | dbm | percent (lab.json "controllerRssi")
+
+
+def to_dbm(v):
+    """Controller RSSI number -> dBm. Negative values are dBm already; 0 / missing = not reported."""
+    v = _num(v)
+    if v is None or v == 0:
+        return None
+    if v < 0:
+        return int(v)
+    if SCALE["mode"] == "percent":
+        return int(v - 100)
+    if SCALE["mode"] == "dbm":
+        return -int(v)
+    return int(round(v / 2 - 110)) if v <= 220 else None
+
+
 def _rssi(st):
-    r = _num(_get(st, "rssi", "signal", "signal_strength"))
-    if r is not None:
-        return int(r)
-    rcpi = _num(_get(st, "rcpi", "uplink_rcpi"))
-    return int(rcpi / 2 - 110) if rcpi is not None and 0 < rcpi <= 220 else None
+    v = _get(st, "rssi", "signal", "signal_strength", "rcpi", "uplink_rcpi")
+    return to_dbm(v)
 
 
 def _band(st):
-    b = str(_get(st, "band", "frequency_band", "freq_band", "radio") or "")
+    b = str(_get(st, "band", "frequency_band", "freq_band", "radio") or "").strip().upper()
     f = _num(_get(st, "freq", "frequency", "channel_freq"))
     ch = _num(_get(st, "channel"))
-    if "2" in b[:2] or (f and f < 3000) or (ch and 0 < ch <= 14):
+    if b.startswith("2") or (f and f < 3000) or (ch and 0 < ch <= 14):
         return "2.4G"
     if b.startswith("6") or (f and f > 5925):
         return "6G"
-    if b or f or ch:
+    if b.startswith("5") or f or ch:
         return "5G"
     return ""
 
@@ -85,12 +105,16 @@ def parse_topology(text):
         for st in d.get("station_info") or d.get("stations") or []:
             if not isinstance(st, dict):
                 continue
-            sm = norm_mac(_get(st, "mac_address", "sta_mac", "mac"))
+            sm = norm_mac(_get(st, "station_mac", "mac_address", "sta_mac", "mac"))
             if not sm:
                 continue
+            dn_bps, up_bps = _num(st.get("last_data_downlink_rate_in_bps")), _num(st.get("last_data_uplink_rate_in_bps"))
             stations.append({"mac": sm, "rssi": _rssi(st), "band": _band(st), "bssid": norm_mac(_get(st, "bssid", "connected_bss", "bss")),
-                             "phyDownMbps": _num(_get(st, "downlink_rate", "tx_rate", "last_data_downlink_rate", "phy_rate")),
-                             "phyUpMbps": _num(_get(st, "uplink_rate", "rx_rate", "last_data_uplink_rate")),
+                             "phyDownMbps": _num(st.get("station_downlink")) or _num(_get(st, "downlink_rate", "tx_rate", "phy_rate")) or None,
+                             "phyUpMbps": _num(st.get("station_uplink")) or _num(_get(st, "uplink_rate", "rx_rate")) or None,
+                             "downMbps": round(dn_bps / 1e6, 3) if dn_bps is not None else None,
+                             "upMbps": round(up_bps / 1e6, 3) if up_bps is not None else None,
+                             "btm": str(st.get("bss_transition_support", "")) == "1",
                              "connectedS": _num(_get(st, "connect_time", "connected_time", "assoc_time")), "raw": st})
         lan = [norm_mac(_get(x, "non_1905_neighbour_mac_address", "mac_address", "mac")) for x in d.get("lan_port_info") or [] if isinstance(x, dict)]
         bh = {}
@@ -100,7 +124,22 @@ def parse_topology(text):
         r = _num(_get(d, "backhaul_rssi", "uplink_rssi", "backhaul_signal"))
         if r is not None:
             bh["rssi"] = int(r)
-        out.append({"mac": mac, "ip": _get(d, "ip_addr", "ip_address", "ip") or "", "name": _get(d, "device_name", "name") or "",
+        if parent is not None and "child_band" in d:      # Realtek: the uplink as the parent sees it
+            cb = str(d.get("child_band") or "").strip().upper()
+            if cb[:1] in ("2", "5", "6"):
+                bh.setdefault("type", "wifi")
+                bh["band"] = {"2": "2.4G", "5": "5G", "6": "6G"}[cb[0]]
+                bh["rssi"] = to_dbm(d.get("child_rssi"))
+                bh["rssiRaw"] = d.get("child_rssi")
+                bh["phyRateMbps"], bh["phyUpMbps"] = _num(d.get("child_downlink")), _num(d.get("child_uplink"))
+                dn, up = _num(d.get("child_last_data_downlink_rate_in_bps")), _num(d.get("child_last_data_uplink_rate_in_bps"))
+                bh["downMbps"] = round(dn / 1e6, 3) if dn is not None else None
+                bh["upMbps"] = round(up / 1e6, 3) if up is not None else None
+            elif cb:
+                bh.setdefault("type", "wired" if re.search(r"ETH|LAN|WIRE", cb) else cb.lower())
+        ip = str(_get(d, "ip_addr", "ip_address", "ip") or "")
+        out.append({"mac": mac, "ip": ip if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip) else "", "name": _get(d, "device_name", "name") or "",
+                    "model": d.get("model_name") or "", "serial": d.get("serial_number") or "",
                     "parent": parent, "depth": depth, "stations": stations, "lan": [m for m in lan if m], "backhaul": bh,
                     "version": _get(d, "software_version") or ""})
         for c in d.get("child_devices") or []:
