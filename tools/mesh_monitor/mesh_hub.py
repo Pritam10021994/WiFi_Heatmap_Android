@@ -36,21 +36,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import mesh_collector as mc  # noqa: E402
+import rtkmap  # noqa: E402
 
 ZONES = {"good": -60, "moderate": -70, "poor": -80}
 FAILURES = {"AP_STEER", "BAND_STEER", "CLIENT_LEAVE", "TOPOLOGY_CHANGE", "BACKHAUL_CHANGE", "NODE_DOWN",
-            "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL"}
+            "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL", "STEER_REJECTED", "CLIENT_TIMEOUT"}
 LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Client joined", "CLIENT_LEAVE": "Wi-Fi client left",
           "WIRED_JOIN": "Ethernet client joined", "WIRED_LEAVE": "Ethernet client left", "TOPOLOGY_CHANGE": "Topology change",
           "BACKHAUL_CHANGE": "Backhaul change", "NODE_DOWN": "Node unreachable", "NODE_UP": "Node back",
           "WIFI_DISCONNECT": "Wi-Fi disconnected", "WIFI_RECONNECT": "Wi-Fi reconnected", "GATEWAY_PING_FAIL": "Gateway ping failure",
           "INTERNET_PING_FAIL": "Internet ping failure", "VIDEO_STALL": "Video buffering", "ROAM": "Roam (same unit)",
-          "THROUGHPUT": "Throughput test", "MARK": "Mark", "CHANNEL_CHANGE": "Channel change"}
+          "THROUGHPUT": "Throughput test", "MARK": "Mark", "CHANNEL_CHANGE": "Channel change",
+          "STEER_REQUEST": "Steering request (BTM accepted)", "STEER_REJECTED": "Steering request rejected", "CLIENT_TIMEOUT": "Client timed out"}
 # read-only commands run on every online node when a failure event is captured (override with "eventCmds" in lab.json)
 EVENT_CMDS = {
     "iw": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400", "iw dev",
            "for i in $(iw dev | awk '/Interface/{print $2}'); do echo \"== $i\"; iw dev $i station dump; done",
-           "bridge fdb show 2>/dev/null || brctl showmacs br0", "cat /proc/net/arp"],
+           "bridge fdb show 2>/dev/null || brctl showmacs br0", "cat /proc/net/arp",
+           "tail -n 200 /tmp/log/meshlog 2>/dev/null", "cat /tmp/topology_json /tmp/airtel_mesh_topology /tmp/map_status 2>/dev/null",
+           "f=$(find /tmp /var -name easymesh_log.txt 2>/dev/null | head -n 1); [ -n \"$f\" ] && tail -n 300 \"$f\""],
     "mtk": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400",
             "cat /proc/net/arp", "brctl showmacs br0 2>/dev/null || bridge fdb show",
             "cat ~/client_db.txt /client_db.txt /tmp/client_db.txt 2>/dev/null | tail -n 200"],
@@ -97,6 +101,8 @@ class Hub:
         self.raw = {}
         self.pool = cf.ThreadPoolExecutor(max_workers=8)
         self.sim = Sim(cfg) if demo else None
+        self.meshlog = rtkmap.MeshlogTracker(self.started)
+        self.ctl_steer = {}         # client mac -> time of the last steer the controller logged
 
     # ------------------------------------------------------------------ collection
     def poll_once(self):
@@ -106,7 +112,23 @@ class Hub:
             futs = {n.cfg["id"]: self.pool.submit(n.poll) for n in self.nodes}
             self.raw = {k: f.result() for k, f in futs.items()}
             snap = mc.build(self.cfg, self.nodes, self.raw)
+            root = next((n.cfg["id"] for n in self.nodes if mc.is_root(n.cfg)), None)
+            if root and self.raw.get(root, {}).get("meshlog"):
+                self.controller_events(self.raw[root]["meshlog"], snap)   # first, so poll diffs don't double-report steers
         self.ingest(snap)
+
+    def controller_events(self, text, snap):
+        names = {c["mac"]: c.get("name") or c.get("phone") or "" for c in snap["clients"]}
+        def bss_info(b):
+            if b in mc.BSS_MAP:
+                return mc.BSS_MAP[b]
+            owner = mc.mac_owner(b, {o["id"]: set(o.get("macs") or []) for o in snap["nodes"]})
+            return (owner or "", "")
+        for e in self.meshlog.feed(text, bss_info):
+            if e["type"] in ("AP_STEER", "BAND_STEER"):
+                self.ctl_steer[e["mac"]] = e["t"]
+            self.add(e["type"], source="controller", t=e["t"], client=names.get(e["mac"]) or e["mac"], mac=e["mac"],
+                     frm=e.get("frm", ""), to=e.get("to", ""), note=e.get("note", ""))
 
     def loop(self):
         while True:
@@ -192,6 +214,8 @@ class Hub:
             if o is None:
                 self.add("WIRED_JOIN" if c.get("medium") == "ethernet" else "CLIENT_JOIN", client=who, mac=mac, node=c["node"], rssi=c.get("rssi"))
             elif c.get("medium") != "ethernet" and o.get("medium") != "ethernet":
+                if now_ms() - self.ctl_steer.get(mac, 0) < 20000:
+                    continue                    # the controller's log already reported this steer, with exact time
                 if o["node"] != c["node"]:
                     self.add("AP_STEER", client=who, mac=mac, node=c["node"], frm=f"{o['node']} {o.get('band') or ''}".strip(),
                              to=f"{c['node']} {c.get('band') or ''}".strip(), rssi=c.get("rssi"), note=f"RSSI before {o.get('rssi')} dBm")
@@ -515,8 +539,14 @@ def find_agents(cfg):
     node = mc.Node(root)
     try:
         txt = node.run("cat /proc/net/arp; echo ===LEASES; cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases 2>/dev/null")
+        topo = rtkmap.parse_topology(node.run("cat /tmp/topology_json 2>/dev/null"))
     finally:
         node.close()
+    if topo["raw_ok"]:
+        ag = [d for d in topo["devices"] if d["depth"]]
+        print(f"EasyMesh controller on the ONT reports {len(ag)} agent(s)" + (":" if ag else " (none joined right now)."))
+        for d in ag:
+            print(f"  agent {d['mac']}  IP {d['ip'] or '?'}  {d['name']}  parent {d['parent']}  {len(d['stations'])} clients")
     arp, leases = txt.split("===LEASES", 1) if "===LEASES" in txt else (txt, "")
     names = {}
     for line in leases.splitlines():

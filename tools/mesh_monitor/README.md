@@ -43,6 +43,25 @@ python mesh_hub.py                 # prints the web-map URL and the Hub URL for 
 Optional video source on the LAN (to keep the internet out of the video KPI): set the app's *Video source* to
 `http://<laptop>:8080/video?bytes={bytes}`.
 
+## EasyMesh controller on the ONT (ONT login only)
+
+The lab ONT runs Realtek's EasyMesh stack (`map_controller`, `zyMAPSteer`, config `/etc/config/rtkmap`). With `"rtkmap": true` on the ONT
+(the default in `--init`), every poll also reads, read-only:
+
+| File | Gives |
+|---|---|
+| `/tmp/topology_json` | the controller's mesh tree: each agent (MAC, IP, parent, backhaul) with its Wi-Fi stations and LAN neighbours |
+| `/tmp/log/meshlog` | the controller's steering log: BTM steering requests and results, joins / leaves per BSS with reason codes, timeouts |
+| `/tmp/map_status` | EasyMesh onboarding state |
+
+So agents you cannot log in to, or that are not in `lab.json`, are still drawn with their clients, and every steer the controller makes
+appears in the timeline with its exact time, target BSS, BTM result (e.g. *rejected, no suitable candidate*) and the leave reason code.
+New event types: **Steering request** (BTM accepted), **Steering request rejected** and **Client timed out** (the last two capture logs).
+Steers seen in the controller log are not reported a second time from the poll-to-poll comparison.
+Each failure folder also gets the last 200 meshlog lines, `topology_json` and the tail of `easymesh_log.txt` from the ONT.
+The field names inside `station_info` / `child_devices` were not seen yet (no agent was joined when checked); the parser accepts the usual names
+(RSSI or RCPI, band / frequency, backhaul type / RSSI). `--find-agents` prints the agents the controller reports.
+
 ## How the topology is detected
 
 | Link | Evidence |

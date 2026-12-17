@@ -26,6 +26,7 @@ Setup:
   python mesh_collector.py                 # starts collecting -> snapshot.json
   python mesh_collector.py --parse dmesg.txt   # test the parser on a saved dmesg output
 """
+import rtkmap
 import argparse, json, os, queue, re, shutil, socket, struct, subprocess, sys, threading, time, pathlib, datetime
 
 EXAMPLE = {
@@ -36,7 +37,7 @@ EXAMPLE = {
     "nodes": [
         {"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "CHANGE_ME", "parent": None, "root": True,
          "shell": {"enter": "sh", "password": "CHANGE_ME_SHELL_PASSWORD"},
-         "driver": "iw", "radios": {"2.4G": "wlan1", "5G": "wlan0"}, "backhaulBss": ["wlan0-vap2"],
+         "driver": "iw", "radios": {"2.4G": "wlan1", "5G": "wlan0"}, "backhaulBss": ["wlan0-vap2"], "rtkmap": True,
          "leases": True},
         {"id": "M1", "ip": "192.168.1.2", "user": "root", "password": "CHANGE_ME", "parent": "auto",
          "backhaul": "auto", "radios": {"2.4G": "ra0", "5G": "rax0"}, "apcli": ["apcli0", "apclix0"],
@@ -220,6 +221,9 @@ def parse_iw_dev(text):
             m = re.match(r"channel (\d+) \((\d+) MHz\), width: (\d+)", t)
             if m:
                 cur.update(channel=int(m.group(1)), freq=int(m.group(2)), width=int(m.group(3)))
+            m = re.match(r"addr ([0-9a-f:]{17})", t)
+            if m:
+                cur["addr"] = m.group(1)
             m = re.match(r"txpower ([\d.]+)", t)
             if m:
                 cur["txpower"] = float(m.group(1))
@@ -257,6 +261,10 @@ def common_cmds(n):
               "echo '===MM fdb'", "bridge fdb show 2>/dev/null",
               "echo '===MM brmacs'", "brctl showmacs br0 2>/dev/null; brctl showmacs br-lan 2>/dev/null",
               "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"]
+    if n.get("rtkmap"):   # Realtek EasyMesh controller files (read only)
+        parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null",
+                  "echo '===MM meshlog'", "tail -n 300 /tmp/log/meshlog 2>/dev/null",
+                  "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null"]
     if n.get("leases"):
         parts += ["echo '===MM leases'",
                   "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null"]
@@ -676,6 +684,49 @@ def classify(nodes):
             "chain": " / ".join(f"{a['parent']}→{a['id']}" for a in agents)}
 
 
+def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
+    """Agents, their clients and LAN neighbours from the ONT's EasyMesh controller (/tmp/topology_json).
+    Fills in agents the hub cannot log in to (or that are not in lab.json); returns {node id: (parent id, backhaul)}."""
+    sec = raw.get(root) or {}
+    topo = rtkmap.parse_topology(sec.get("meshtopo", ""))
+    if not topo["raw_ok"]:
+        return {}
+    snap["controller"] = {"agents": max(0, len(topo["devices"]) - 1), "status": (sec.get("mapstatus") or "").strip()}
+    have = {c["mac"] for c in snap["clients"]}
+    ids, res = {}, {}
+    for d in topo["devices"]:
+        nid = root if d["depth"] == 0 else mac_owner(d["mac"], node_macs)
+        if d["depth"] and not nid:                       # agent not in lab.json: draw it from the controller's data
+            nid = d["name"] or "Agent-" + d["mac"][-5:].replace(":", "")
+            snap["nodes"].append({"id": nid, "ip": d["ip"], "role": "agent", "parent": None, "online": True, "radios": [],
+                                  "viaController": True, "macs": [d["mac"]], "driver": "controller"})
+            outs[nid] = snap["nodes"][-1]
+            node_macs[nid] = {d["mac"]}
+        ids[d["mac"]] = nid
+        if d["depth"]:
+            res[nid] = (ids.get(d["parent"], root), d["backhaul"])
+            if outs[nid].get("viaController"):
+                outs[nid]["parent"] = res[nid][0]
+        ssh_ok = nid in raw and "error" not in raw[nid]
+        if ssh_ok and d["depth"]:
+            continue                                     # the node's own tables are better
+        for st in d["stations"]:
+            if st["mac"] in have or mac_owner(st["mac"], node_macs):
+                continue
+            have.add(st["mac"])
+            snap["clients"].append({"mac": st["mac"], "node": nid, "band": st["band"], "rssi": st["rssi"], "bssid": st["bssid"],
+                                    "phyDownMbps": st["phyDownMbps"], "phyUpMbps": st["phyUpMbps"], "connectedS": st["connectedS"],
+                                    "ip": snap.get("_ip", {}).get(st["mac"], ""), "name": snap.get("_names", {}).get(st["mac"], ""),
+                                    "medium": "wifi", "via": "controller"})
+        for m in d["lan"]:
+            if m in have or mac_owner(m, node_macs):
+                continue
+            have.add(m)
+            snap["clients"].append({"mac": m, "node": nid, "medium": "ethernet", "band": "LAN", "rssi": None, "via": "controller",
+                                    "ip": snap.get("_ip", {}).get(m, ""), "name": snap.get("_names", {}).get(m, "")})
+    return res
+
+
 def resolve_topology(cfg, nodes, raw, snap):
     outs = {o["id"]: o for o in snap["nodes"]}
     cfgs = {x.cfg["id"]: x.cfg for x in nodes}
@@ -707,6 +758,7 @@ def resolve_topology(cfg, nodes, raw, snap):
                 bh_sta[owner] = {"mac": mac, "node": nid, "band": "5G", "rssi": st.get("signal"),
                                  "phyDownMbps": st.get("tx", {}).get("mbps"), "phyUpMbps": st.get("rx", {}).get("mbps"),
                                  "mcs": st.get("tx", {}).get("mcs"), "nss": st.get("tx", {}).get("nss"), "bw": st.get("tx", {}).get("bw")}
+    ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
     # per node: port -> nodes learned there; uplink port = where the root is learned
     portsets, uplink = {}, {}
     for nid, fdb in fdbs.items():
@@ -725,8 +777,11 @@ def resolve_topology(cfg, nodes, raw, snap):
             return port in lan
         return not WIFI_IF.match(port) and not port.startswith("br") and port != uplink.get(nid)
     # parents
-    for nid, o in outs.items():
+    for nid, o in list(outs.items()):
         if nid == root:
+            continue
+        if o.get("viaController"):
+            o["backhaul"] = dict(ctl.get(nid, (None, {}))[1] or {"type": "unknown"}, detectedBy="EasyMesh controller topology")
             continue
         want = cfgs[nid].get("backhaul", "auto")
         conf_parent = cfgs[nid].get("parent", "auto")
@@ -752,6 +807,11 @@ def resolve_topology(cfg, nodes, raw, snap):
                 parent, port = _nearest(cands, portsets)
                 how = f"bridge table of {parent} ({port})"
                 bh = {"type": "wired", "linkMbps": 1000, "port": port}
+        if not parent and nid in ctl:
+            parent, bh0 = ctl[nid]
+            how = "EasyMesh controller topology"
+            if bh0:
+                bh = dict(bh, **bh0)
         if not parent and conf_parent not in ("auto", None, ""):
             parent, how = conf_parent, "lab.json"
         if not parent:
@@ -785,8 +845,15 @@ def resolve_topology(cfg, nodes, raw, snap):
     snap["topology"] = classify(snap["nodes"])
 
 
+BSS_MAP = {}  # bssid -> (node id, band), for the controller's meshlog
+
+
 def build_iw(n, node, s, snap, out, ipmap, names, dt):
     dev = parse_iw_dev(s.get("iwdev", ""))
+    bands = {ifc: band for band, ifc in n.get("radios", {}).items()}
+    for ifc, d in dev.items():
+        if d.get("addr"):
+            BSS_MAP[d["addr"]] = (n["id"], bands.get(ifc) or ("backhaul" if ifc in n.get("backhaulBss", []) else ""))
     for band, ifc in n.get("radios", {}).items():
         d = dev.get(ifc, {})
         sv = parse_iw_survey(s.get("survey_" + ifc, ""), d.get("freq"))
