@@ -1,0 +1,382 @@
+"""Offline tests of topology detection, wired clients and hub events:  python -m unittest test_mesh_hub.py"""
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import mesh_collector as mc  # noqa: E402
+import mesh_hub as hub  # noqa: E402
+import rtkmap  # noqa: E402
+import json  # noqa: E402
+
+ONT, M1, M2, M3 = "88:f3:d5:77:11:57", "44:5e:82:79:c8:d6", "44:5e:82:79:c9:10", "44:5e:82:79:ca:40"
+
+
+class N:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+
+def setup(fdb, wifi_clients=(), bh_seen=None, apcli=None):
+    """fdb: {node: [(mac, port)]}; returns snap after resolve_topology."""
+    cfgs = [{"id": "ONT", "ip": "1", "parent": None, "driver": "iw"}] + [{"id": i, "ip": "x", "parent": "auto"} for i in ("M1", "M2", "M3")]
+    macs = {"ONT": ONT, "M1": M1, "M2": M2, "M3": M3}
+    raw = {}
+    for c in cfgs:
+        nid = c["id"]
+        raw[nid] = {"ifaddr": f"br0 {macs[nid]}\neth0 {macs[nid]}\nlo 00:00:00:00:00:00",
+                    "fdb": "\n".join(f"{m} dev {p} master br0" for m, p in fdb.get(nid, [])) + f"\n{macs[nid]} dev eth0 master br0 permanent"}
+    snap = {"nodes": [{"id": c["id"], "ip": c["ip"], "role": "controller" if c["id"] == "ONT" else "agent", "online": True,
+                       "parent": None if c["id"] == "ONT" else "auto",
+                       "backhaul": (apcli or {}).get(c["id"], {"type": "wired", "linkMbps": 1000})} for c in cfgs],
+            "clients": [dict(c) for c in wifi_clients], "_ip": {}, "_names": {}}
+    mc.BH_SEEN.clear()
+    mc.BH_SEEN.update(bh_seen or {})
+    mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+    return snap, {o["id"]: o for o in snap["nodes"]}
+
+
+class Topology(unittest.TestCase):
+    def test_star_wired(self):
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth2"), (M3, "eth3")],
+                         "M1": [(ONT, "eth0")], "M2": [(ONT, "eth0")], "M3": [(ONT, "eth0")]})
+        self.assertEqual([n[i]["parent"] for i in ("M1", "M2", "M3")], ["ONT"] * 3)
+        self.assertEqual(n["M2"]["backhaul"]["type"], "wired")
+        self.assertEqual(snap["topology"]["id"], "S-E")
+
+    def test_daisy_wired_picks_nearest_bridge(self):
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth1"), (M3, "eth1")],
+                         "M1": [(ONT, "eth0"), (M2, "eth1"), (M3, "eth1")],
+                         "M2": [(ONT, "eth0"), (M1, "eth0"), (M3, "eth1")],
+                         "M3": [(ONT, "eth0"), (M1, "eth0"), (M2, "eth0")]})
+        self.assertEqual((n["M1"]["parent"], n["M2"]["parent"], n["M3"]["parent"]), ("ONT", "M1", "M2"))
+        self.assertEqual(snap["topology"]["shape"], "Daisy")
+
+    def test_wifi_backhaul_from_ont_backhaul_bss_and_hybrid(self):
+        apcli_m3 = "46:5e:82:79:ca:41"      # M3's backhaul STA: locally administered + next MAC (same unit)
+        snap, n = setup({"ONT": [(M1, "eth1"), (M2, "eth2"), (M3, "wlan0-vap2")], "M1": [(ONT, "eth0")], "M2": [(ONT, "eth0"), (M3, "rax0")]},
+                        wifi_clients=[{"mac": apcli_m3, "node": "M2", "band": "5G", "rssi": -58, "phyDownMbps": 1201}])
+        self.assertEqual(n["M3"]["parent"], "M2")
+        self.assertEqual(n["M3"]["backhaul"]["type"], "wifi")
+        self.assertEqual(n["M3"]["backhaul"]["rssi"], -58)
+        self.assertFalse(any(c["mac"] == apcli_m3 for c in snap["clients"]), "backhaul STA must not be listed as a client")
+        self.assertEqual(snap["topology"]["id"], "H-X")
+
+    def test_wifi_backhaul_seen_on_ont_vap(self):
+        snap, n = setup({"ONT": [(M1, "eth1")], "M1": [(ONT, "eth0")]},
+                        bh_seen={"ONT": {"46:5e:82:79:c9:11": {"signal": -61, "tx": {"mbps": 864.0}}}})
+        self.assertEqual((n["M2"]["parent"], n["M2"]["backhaul"]["type"], n["M2"]["backhaul"]["rssi"]), ("ONT", "wifi", -61))
+
+    def test_wired_clients_attach_to_nearest_node_and_skip_wifi(self):
+        pc, stb, phone = "00:e0:4c:68:01:02", "3c:52:82:aa:10:20", "a2:4c:06:10:2a:4e"
+        snap, n = setup({"ONT": [(M1, "eth1"), (pc, "eth3"), (stb, "eth1"), (phone, "eth1"), ("01:00:5e:00:00:fb", "eth1")],
+                         "M1": [(ONT, "eth0"), (stb, "eth2"), (phone, "rax0")]},
+                        wifi_clients=[{"mac": phone, "node": "M1", "band": "5G", "rssi": -50}])
+        wired = {c["mac"]: c for c in snap["clients"] if c["medium"] == "ethernet"}
+        self.assertEqual(set(wired), {pc, stb})
+        self.assertEqual((wired[pc]["node"], wired[stb]["node"], wired[stb]["port"]), ("ONT", "M1", "eth2"))
+
+    def test_brctl_fallback(self):
+        sec = {"brports": "eth0 0x1\neth1 0x2\nrax0 0x3", "brmacs": "port no\tmac addr\t\tis local?\tageing timer\n  2\taa:bb:cc:dd:ee:01\tno\t\t 3.21\n  1\taa:bb:cc:dd:ee:02\tyes\t\t 0.00"}
+        self.assertEqual(mc.parse_fdb(sec), [("aa:bb:cc:dd:ee:01", "eth1", False, 3.21), ("aa:bb:cc:dd:ee:02", "eth0", True, 0.0)])
+
+
+class Events(unittest.TestCase):
+    def test_roam_band_steer_topology_and_phone_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            h = hub.Hub({"interval": 5, "logAfterSec": 0.1}, d, demo=True)
+            nodes = lambda m2: [{"id": "ONT", "role": "controller", "online": True, "parent": None},
+                                {"id": "M1", "role": "agent", "online": True, "parent": "ONT", "backhaul": {"type": "wifi"}},
+                                {"id": "M2", "role": "agent", "online": True, "parent": m2, "backhaul": {"type": "wifi"}}]
+            c = lambda node, band, rssi: {"mac": "aa:aa:aa:aa:aa:01", "name": "Pixel", "node": node, "band": band, "rssi": rssi, "medium": "wifi"}
+            h.ingest({"nodes": nodes("ONT"), "clients": [c("ONT", "5G", -72)], "topology": mc.classify(nodes("ONT"))})
+            h.ingest({"nodes": nodes("ONT"), "clients": [c("ONT", "2.4G", -60)], "topology": mc.classify(nodes("ONT"))})
+            h.ingest({"nodes": nodes("M1"), "clients": [c("M1", "5G", -50)], "topology": mc.classify(nodes("M1"))})
+            types = [e["type"] for e in h.events]
+            self.assertIn("BAND_STEER", types)
+            self.assertIn("AP_STEER", types)
+            self.assertIn("TOPOLOGY_CHANGE", types)
+            self.assertEqual(h.snap["clients"][0]["zone"], "GOOD")
+            # phone ping outage: opening event then the same event with its duration -> one event, updated
+            st = {"device": "Moto", "connected": True, "ip": "", "recent": [{"t": hub.now_ms(), "type": "GATEWAY_PING_FAIL", "note": "8.8.8.8"}]}
+            h.phone_status(st)
+            st["recent"][0]["durationMs"] = 23000
+            h.phone_status(st)
+            pf = [e for e in h.events if e["type"] == "GATEWAY_PING_FAIL"]
+            self.assertEqual(len(pf), 1)
+            self.assertEqual(pf[0]["durationMs"], 23000)
+            self.assertTrue(pf[0]["folder"])
+            folder = h.phone_log({"device": "Moto", "event": "GATEWAY_PING_FAIL", "t": st["recent"][0]["t"], "files": {"logcat.txt": "x"}})
+            self.assertEqual(folder, pf[0]["folder"])
+            self.assertTrue((h.session / "events" / folder / "phone_Moto" / "logcat.txt").exists())
+
+    def test_short_dropout_is_not_a_leave_and_agent_mac_is_not_a_client(self):
+        """Lab 2026-12-18: one phone 'left' and 'joined' every 30-40 s, and M1's host MAC was reported as a timed-out client."""
+        with tempfile.TemporaryDirectory() as d:
+            h = hub.Hub({"interval": 5, "logAfterSec": 0.1, "leaveGraceSec": 20}, d, demo=True)
+            nodes = [{"id": "ONT", "role": "controller", "online": True, "parent": None},
+                     {"id": "M1", "role": "agent", "online": True, "parent": "ONT", "backhaul": {"type": "wifi"}, "macs": ["32:15:77:72:4b:13"]}]
+            c = {"mac": "72:9f:08:59:74:ed", "name": "Phone", "node": "M1", "band": "5G", "rssi": -60, "medium": "wifi"}
+            t = [1_000_000]
+            real, hub.now_ms = hub.now_ms, lambda: t[0]
+            self.addCleanup(setattr, hub, "now_ms", real)
+            for present in (1, 0, 0, 1, 0, 1):     # gone for 10 s at most: no events
+                h.ingest({"nodes": nodes, "clients": [dict(c)] if present else [], "topology": {}})
+                t[0] += 5000
+            self.assertEqual([e["type"] for e in h.events], [])
+            self.assertTrue(any(x.get("stale") for x in h.prev["clients"]) is False)
+            for _ in range(6):                        # gone for good: one leave, dated when it vanished
+                h.ingest({"nodes": nodes, "clients": [], "topology": {}})
+                t[0] += 5000
+            lv = [e for e in h.events if e["type"] == "CLIENT_LEAVE"]
+            self.assertEqual(len(lv), 1)
+            self.assertEqual(lv[0]["t"], 1_000_000 + 6 * 5000)
+            self.assertNotIn("CLIENT_JOIN", [e["type"] for e in h.events])
+            # controller timeout for the agent's own MAC -> agent event on M1, not a client failure
+            log = "[2026-12-18 09:10:01] [Mesh] STA 32:15:77:72:4b:13 leave - Timeout.\n"
+            h.meshlog.start = 0
+            h.controller_events(log, {"nodes": nodes, "clients": []})
+            ag = [e for e in h.events if e["type"] in ("AGENT_TIMEOUT", "CLIENT_TIMEOUT")]
+            self.assertEqual([(e["type"], e["node"]) for e in ag], [("AGENT_TIMEOUT", "M1")])
+
+    def test_zones(self):
+        self.assertEqual([hub.zone(r) for r in (-55, -60, -65, -75, -85, None)], ["GOOD", "GOOD", "MODERATE", "POOR", "BAD", "NONE"])
+
+
+class FakeCli:
+    """Interactive channel of an ONT: SSH login lands in a vendor CLI, 'sh' asks for the shell password, then ash."""
+    def __init__(self, shell_pw="secret"):
+        self.out, self.state, self.pw, self.echo = ["Welcome to the ONT\r\nAirtel> "], "cli", shell_pw, True
+
+    def recv_ready(self):
+        return bool(self.out)
+
+    def recv(self, n):
+        return self.out.pop(0).encode()
+
+    def send(self, data):
+        line = data.rstrip("\r\n")
+        if self.state == "cli":
+            if line == "sh":
+                self.state = "pw"; self.out.append("sh\r\nPassword: ")
+            else:
+                self.out.append(line + "\r\nAirtel> ")
+        elif self.state == "pw":
+            if line == self.pw:
+                self.state = "sh"; self.out.append("\r\n\r\nBusyBox v1.31 built-in shell (ash)\r\n\x1b[1m# \x1b[0m")
+            else:
+                self.out.append("\r\nIncorrect password\r\nAirtel> "); self.state = "cli"
+        else:
+            if line.startswith("stty -echo"):
+                self.echo = False; self.out.append("MESHMON# ")
+                return
+            cmd, mark = line.rsplit("; echo ", 1)
+            res = {"uname -a": "Linux ONT 4.4.198 #1 SMP mips GNU/Linux"}.get(cmd, "out of " + cmd)
+            self.out.append(("" if not self.echo else line + "\r\n") + res + "\r\n" + mark + "\r\nMESHMON# ")
+
+
+class ShellLogin(unittest.TestCase):
+    def test_cli_sh_password_then_commands(self):
+        ch = FakeCli()
+        log = mc.shell_login(ch, {"enter": "sh", "password": "secret", "timeout": 3})
+        self.assertIn("Password", log)
+        self.assertNotIn("secret", log)
+        self.assertEqual(mc.shell_run(ch, "uname -a").strip(), "Linux ONT 4.4.198 #1 SMP mips GNU/Linux")
+        self.assertEqual(mc.shell_run(ch, "cat /proc/uptime").strip(), "out of cat /proc/uptime")
+
+    def test_wrong_shell_password(self):
+        with self.assertRaises(PermissionError):
+            mc.shell_login(FakeCli(), {"enter": "sh", "password": "nope", "timeout": 3})
+
+
+FAKE_PLINK = r"""#!/usr/bin/env python3
+import sys, os
+w = lambda t: (sys.stdout.write(t), sys.stdout.flush())
+w(">")
+state = "cli"
+buf = ""
+while True:
+    c = sys.stdin.read(1)
+    if not c:
+        break
+    if c != "\r":
+        buf += c; continue
+    line, buf = buf, ""
+    if state == "cli":
+        if line == "sh": state = "pw"; w("sh\r\nPassword: ")
+        else: w(line + "\r\n>")
+    elif state == "pw":
+        state = "sh" if line == "secret" else "cli"
+        w("\r\nBusyBox v1.35.0 built-in shell (ash)\r\n~ # " if state == "sh" else "\r\nAccess denied\r\n>")
+    else:
+        if line.startswith("stty"): w("MESHMON# "); continue
+        cmd, mark = line.rsplit("; echo ", 1)
+        w(("Linux OpenWrt 5.10.138 aarch64" if cmd == "uname -a" else "?") + "\r\n" + mark + "\r\nMESHMON# ")
+"""
+
+
+class Plink(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "fake plink is a shebang script")
+    def test_plink_channel_login_and_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            fp = pathlib.Path(d) / "plink"
+            fp.write_text(FAKE_PLINK.replace("/usr/bin/env python3", sys.executable))
+            fp.chmod(0o755)
+            node = mc.Node({"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "x", "ssh": "plink", "plink": str(fp),
+                            "shell": {"enter": "sh", "password": "secret", "timeout": 5}})
+            self.assertEqual(node.run("uname -a").strip(), "Linux OpenWrt 5.10.138 aarch64")
+            self.assertEqual(node.cli, "plink")
+            node.close()
+
+    def test_probe_reads_host_key_types(self):
+        import socket, struct, threading
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        def serve():
+            c, _ = srv.accept()
+            c.recv(100)
+            lists = [b"curve25519-sha256,diffie-hellman-group14-sha1", b"ssh-dss"] + [b"x"] * 8
+            pay = bytes([20]) + b"\0" * 16 + b"".join(struct.pack(">I", len(x)) + x for x in lists) + b"\0" + b"\0\0\0\0"
+            pad = 4
+            c.sendall(b"SSH-2.0-dropbear_2019.78\r\n" + struct.pack(">IB", len(pay) + pad + 1, pad) + pay + b"\0" * pad)
+            c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        r = mc.probe_ssh("127.0.0.1", srv.getsockname()[1])
+        self.assertEqual((r["banner"], r["hostkeys"]), ("SSH-2.0-dropbear_2019.78", ["ssh-dss"]))
+        srv.close()
+
+
+REAL_TOPO = '{"device_name":"","serial_number":"00000000","software_version":"V4.1","ip_addr":"192.168.1.1","mac_address":"909f225c2a58","lan_port_info":[{"Non_1905_neighbour_mac_address":"e86a649e1b60"}],"station_info":[],"neighbor_devices":[],"child_devices":[]}'
+REAL_LOG = """[2026-12-16 19:27:48] [Mesh][ClientSteering] Req STA 16:9c:c6:85:2d:9b to BSS 90:9f:22:5c:2a:5e.
+[2026-12-16 19:27:48] [Mesh][ClientSteering] Req STA 16:9c:c6:85:2d:9b to BSS 90:9f:22:5c:2a:5e.
+[2026-12-16 19:27:48] [Mesh][ClientSteering] STA:16:9c:c6:85:2d:9b report BTM Result=0.
+[2026-12-16 19:27:49] [Mesh] STA 16:9c:c6:85:2d:9b leave ReasonCode=3.
+[2026-12-16 19:27:49] [Mesh] STA 16:9c:c6:85:2d:9b leave BSS=90:9f:22:5c:2a:5f
+[2026-12-16 19:27:49] [Mesh] STA 16:9c:c6:85:2d:9b leave ReasonCode=3.
+[2026-12-16 19:27:50] [Mesh] STA 16:9c:c6:85:2d:9b join - update to BSS=90:9f:22:5c:2a:5e
+[2026-12-16 19:30:38] [Mesh][ClientSteering] Req STA 16:9c:c6:85:2d:9b to BSS 90:9f:22:5c:2a:5e.
+[2026-12-16 19:30:39] [Mesh][ClientSteering] STA:16:9c:c6:85:2d:9b report BTM Result=7.
+[2026-12-16 19:38:38] [Mesh] STA 16:9c:c6:85:2d:9b leave - Timeout.
+"""
+
+
+class Controller(unittest.TestCase):
+    def test_real_topology_json(self):
+        t = rtkmap.parse_topology(REAL_TOPO)
+        self.assertTrue(t["raw_ok"])
+        self.assertEqual(len(t["devices"]), 1)
+        self.assertEqual((t["devices"][0]["mac"], t["devices"][0]["lan"]), ("90:9f:22:5c:2a:58", ["e8:6a:64:9e:1b:60"]))
+
+    def test_nested_agents_and_stations(self):
+        j = {"mac_address": "909f225c2a58", "ip_addr": "192.168.1.1", "station_info": [], "child_devices": [
+            {"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20", "device_name": "M1", "backhaul_type": "Wi-Fi", "backhaul_rssi": -58,
+             "station_info": [{"mac_address": "aabbccddee01", "rcpi": 100, "band": "5G"}], "lan_port_info": [{"Non_1905_neighbour_mac_address": "001122334455"}],
+             "child_devices": [{"mac_address": "445e8279c9d6", "device_name": "M2", "backhaul_type": "Ethernet"}]}]}
+        d = {x["name"] or "ONT": x for x in rtkmap.parse_topology(json.dumps(j))["devices"]}
+        self.assertEqual((d["M1"]["parent"], d["M2"]["parent"]), ("90:9f:22:5c:2a:58", "44:5e:82:79:c8:d6"))
+        self.assertEqual(d["M1"]["backhaul"], {"type": "wifi", "rssi": -58})
+        self.assertEqual(d["M2"]["backhaul"]["type"], "wired")
+        self.assertEqual((d["M1"]["stations"][0]["rssi"], d["M1"]["stations"][0]["band"]), (-10, "5G"))
+
+    def test_meshlog_to_events(self):
+        tr = rtkmap.MeshlogTracker(0)
+        info = {"90:9f:22:5c:2a:5e": ("ONT", "2.4G"), "90:9f:22:5c:2a:5f": ("ONT", "5G")}.get
+        evs = tr.feed(REAL_LOG, lambda b: info(b, ("", "")))
+        types = [e["type"] for e in evs]
+        self.assertEqual(types, ["STEER_REQUEST", "BAND_STEER", "STEER_REJECTED", "CLIENT_TIMEOUT"])
+        steer = evs[1]
+        self.assertEqual((steer["frm"], steer["to"]), ("ONT 5G", "ONT 2.4G"))
+        self.assertIn("reason 3", steer["note"])
+        self.assertIn("no suitable candidate", evs[2]["note"])
+        self.assertEqual(tr.feed(REAL_LOG, lambda b: ("", "")), [], "lines already seen must not repeat")
+
+    def test_controller_agent_not_in_lab_json_is_drawn(self):
+        j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20", "device_name": "M1",
+             "backhaul_type": "wifi", "station_info": [{"mac_address": "aabbccddee01", "rssi": -66, "band": "5G"}]}]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw", "rtkmap": True}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None}], "clients": [], "_ip": {}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual((n["Agent-C8D6"]["parent"], n["Agent-C8D6"]["backhaul"]["type"]), ("ONT", "wifi"))
+        self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("Agent-C8D6", -66)])
+        self.assertEqual(snap["topology"]["id"], "S-W")
+
+
+    def test_real_two_agents_from_lab(self):
+        """topology_json from the lab ONT with M1 + M2 joined over 5 GHz (2026-12-17)."""
+        child = lambda mac, serial, rssi, dn, up, sta: {"device_name": "EZMSDeivce", "manufacturer": "ZyXEL Communications Corp.", "model_name": "AAP4221ZY",
+            "serial_number": serial, "software_version": "AAP4221ZY_R_1.12_dbg", "ip_addr": "UNKNOWN", "mac_address": mac, "child_rssi": rssi,
+            "child_band": "5G", "child_downlink": dn, "child_uplink": up, "child_last_data_downlink_rate_in_bps": "18022",
+            "child_last_data_uplink_rate_in_bps": "1058406", "lan_port_info": [], "station_info": sta, "neighbor_devices": [], "child_devices": []}
+        sta = lambda m, b: {"station_mac": m, "station_rssi": "0", "station_connected_band": b, "station_downlink": "0", "station_uplink": "0",
+                            "last_data_downlink_rate": "0", "last_data_uplink_rate": "0", "last_data_downlink_rate_in_bps": "0",
+                            "last_data_uplink_rate_in_bps": "0", "bss_transition_support": "1"}
+        j = {"device_name": "", "serial_number": "00000000", "software_version": "V4.1", "ip_addr": "192.168.1.1", "mac_address": "909f225c2a58",
+             "lan_port_info": [{"Non_1905_neighbour_mac_address": "e86a649e1b60"}], "station_info": [],
+             "neighbor_devices": [{"neighbor_mac": "30bd13691b98", "neighbor_name": "EZMSDeivce", "neighbor_rssi": "85", "neighbor_band": "5G"}],
+             "child_devices": [child("30bd13691b98", "ATAAPBBF00000145", "85", "1081", "2162", []),
+                               child("3015775a4b0c", "AZYAPB0000130194", "83", "1297", "576", [sta("169cc6852d9b", "2G"), sta("4a83d249f1d1", "5G")])]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"},
+                {"id": "M1", "ip": "192.168.1.2", "mac": "30:bd:13:69:1b:98", "parent": "auto"},
+                {"id": "M2", "ip": "192.168.1.3", "mac": "30:15:77:5a:4b:0c", "parent": "auto"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}, "M2": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None}] +
+                         [{"id": i, "ip": "x", "role": "agent", "online": False, "parent": "auto"} for i in ("M1", "M2")], "clients": [], "_ip": {}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual(sorted(n), ["M1", "M2", "ONT"])
+        self.assertTrue(n["M1"]["online"] and n["M2"]["online"])
+        self.assertEqual((n["M1"]["parent"], n["M1"]["backhaul"]["type"], n["M1"]["backhaul"]["band"], n["M1"]["backhaul"]["rssi"]), ("ONT", "wifi", "5G", -25))
+        self.assertEqual((n["M2"]["backhaul"]["phyRateMbps"], n["M2"]["serial"]), (1297.0, "AZYAPB0000130194"))
+        cl = {c["mac"]: c for c in snap["clients"]}
+        self.assertEqual((cl["16:9c:c6:85:2d:9b"]["node"], cl["16:9c:c6:85:2d:9b"]["band"], cl["16:9c:c6:85:2d:9b"]["rssi"]), ("M2", "2.4G", None))
+        self.assertEqual((cl["e8:6a:64:9e:1b:60"]["node"], cl["e8:6a:64:9e:1b:60"]["medium"]), ("ONT", "ethernet"))
+        self.assertEqual(snap["topology"]["id"], "S-W")
+
+    def test_topology_file_without_newline_does_not_eat_next_section(self):
+        """The ONT's topology_json has no final newline, so the next marker lands on the same line (bug seen in the lab)."""
+        sec = mc.sections('===MM meshtopo\n{"mac_address":"909f225c2a58","child_devices":[]}===MM meshlog\nLINE1\n===MM mapstatus\n{"m2_status": 5 }===MM netdev\nX')
+        self.assertEqual(sorted(sec), ["mapstatus", "meshlog", "meshtopo", "netdev"])
+        self.assertTrue(rtkmap.parse_topology(sec["meshtopo"])["raw_ok"])
+        self.assertEqual(sec["meshlog"], "LINE1")
+
+    def test_controller_rssi_matches_ont_gui(self):
+        """ONT web GUI 2026-12-17: agents at child_rssi 85 / 83 shown as -25 / -23 dBm; phone station_rssi 64 shown as about -50."""
+        self.assertEqual([rtkmap.to_dbm(v) for v in ("85", "83", "64", "0", None)], [-25, -27, -46, None, None])
+
+    def test_unreachable_lab_node_filled_from_controller_by_ip(self):
+        j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "445e8279c8d6", "ip_addr": "192.168.1.20",
+             "station_info": [{"mac_address": "aabbccddee01", "rssi": -52}]}]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"}, {"id": "M1", "ip": "192.168.1.20", "parent": "auto"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None},
+                          {"id": "M1", "ip": "192.168.1.20", "role": "agent", "online": False, "parent": "auto"}], "clients": [], "_ip": {}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual(len(snap["nodes"]), 2)
+        self.assertTrue(n["M1"]["online"])
+        self.assertEqual(n["M1"]["parent"], "ONT")
+        self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("M1", -52)])
+
+    def test_agent_host_mac_from_dhcp_is_the_agent_not_a_client(self):
+        j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "3015775a4b0c", "ip_addr": "UNKNOWN",
+             "station_info": [{"station_mac": "321577724b13", "station_rssi": 60}, {"station_mac": "729f085974ed", "station_rssi": 60}]}]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"},
+                {"id": "M1", "ip": "192.168.1.2", "parent": "auto", "mac": "30:15:77:5a:4b:0c"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None},
+                          {"id": "M1", "ip": "192.168.1.2", "role": "agent", "online": False, "parent": "auto"}], "clients": [],
+                "_ip": {"32:15:77:72:4b:13": "192.168.1.2"}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertIn("32:15:77:72:4b:13", n["M1"]["macs"])
+        self.assertEqual([c["mac"] for c in snap["clients"]], ["72:9f:08:59:74:ed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

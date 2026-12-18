@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Refresh
@@ -187,6 +188,7 @@ fun HomeScreen(
     onOpen: (String) -> Unit,
     onRadio: () -> Unit,
     onSteering: () -> Unit = {},
+    onMesh: () -> Unit = {},
     onBootup: () -> Unit = {},
     onConnDisc: () -> Unit,
     onSettings: () -> Unit,
@@ -238,6 +240,12 @@ fun HomeScreen(
                 ActionTile(
                     "Steering under live calls", "Test 5 · band / AP steering over WhatsApp, Zoom, Meet · floating monitor",
                     Icons.Rounded.Call, Brand.Cyan, Modifier.fillMaxWidth(), onSteering,
+                )
+            }
+            item {
+                ActionTile(
+                    "Mesh live monitor", "Test 6 · ONT + M1/M2/M3 topology, steering, browsing / VoIP / video KPIs · logs per failure",
+                    Icons.Rounded.AccountTree, Brand.Primary, Modifier.fillMaxWidth(), onMesh,
                 )
             }
             item {

@@ -325,10 +325,10 @@ private fun LiveCard(l: UxLive, onMark: () -> Unit, onStop: () -> Unit, onCall: 
 }
 
 @Composable
-private fun ApNamesCard(ctx: Context, ssid: String, current: String, labels: Map<String, String>, enabled: Boolean, onSave: (Map<String, String>) -> Unit) {
+internal fun ApNamesCard(ctx: Context, ssid: String, current: String, labels: Map<String, String>, enabled: Boolean, title: String = "STEP 2 · NAME THE UNITS (ONT / MESH1 / MESH2)", onSave: (Map<String, String>) -> Unit) {
     var radios by remember { mutableStateOf<List<Radio>>(emptyList()) }
     var names by remember(labels) { mutableStateOf(labels) }
-    SectionCard(title = "STEP 2 · NAME THE UNITS (ONT / MESH1 / MESH2)") {
+    SectionCard(title = title) {
         val namer = remember(labels) { ApNamer(labels) }
         Text(if (current.isNotBlank()) "Connected: ${namer.name(current)} · $current" else "Not connected", fontSize = 13.sp)
         Text("Scan, then name each unit. Radios of one unit (2.4 + 5 GHz) are grouped automatically by MAC – check the grouping.", color = Brand.Muted, fontSize = 12.sp)
@@ -356,14 +356,14 @@ private fun ApNamesCard(ctx: Context, ssid: String, current: String, labels: Map
 }
 
 @Composable
-private fun NumField(label: String, v: Int, modifier: Modifier, onChange: (Int) -> Unit) {
+internal fun NumField(label: String, v: Int, modifier: Modifier, onChange: (Int) -> Unit) {
     var t by remember(v) { mutableStateOf(v.toString()) }
     OutlinedTextField(t, { s -> t = s.filter { it.isDigit() }.take(5); t.toIntOrNull()?.let(onChange) }, label = { Text(label) }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = modifier)
 }
 
 @Composable
-private fun ToggleRow(title: String, sub: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+internal fun ToggleRow(title: String, sub: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -374,7 +374,7 @@ private fun ToggleRow(title: String, sub: String, on: Boolean, enabled: Boolean 
 }
 
 @Composable
-private fun CmdRow(cmd: String, onCopy: (String) -> Unit) {
+internal fun CmdRow(cmd: String, onCopy: (String) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clip(RoundedCornerShape(10.dp)).background(Brand.Bg).padding(8.dp)) {
         Text(cmd, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.weight(1f))
         TextButton(onClick = { onCopy(cmd) }) { Text("Copy") }
@@ -382,7 +382,7 @@ private fun CmdRow(cmd: String, onCopy: (String) -> Unit) {
 }
 
 @Composable
-private fun PermRow(title: String, ok: Boolean, required: Boolean, onGrant: () -> Unit) {
+internal fun PermRow(title: String, ok: Boolean, required: Boolean, onGrant: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 3.dp)) {
         Text(if (ok) "✓" else if (required) "✗" else "–", color = if (ok) Brand.Green else if (required) Brand.Red else Brand.Muted, fontWeight = FontWeight.Bold, modifier = Modifier.width(22.dp))
         Text(title + if (!required) " · optional" else "", fontSize = 13.sp, modifier = Modifier.weight(1f))
@@ -414,7 +414,7 @@ private fun RunCard(r: UxRunInfo, onOpen: () -> Unit, onShare: () -> Unit, onImp
     }
 }
 
-private fun openPdf(ctx: Context, files: List<File>, toast: (String) -> Unit) {
+internal fun openPdf(ctx: Context, files: List<File>, toast: (String) -> Unit) {
     val pdf = files.firstOrNull { it.name.endsWith(".pdf") } ?: return toast("No PDF in this run")
     val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", pdf)
     runCatching {
