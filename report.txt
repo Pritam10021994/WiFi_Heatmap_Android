@@ -1,0 +1,86 @@
+commit: 7e83044a595dab9e8b363e0a349e0ff83b0bd86a
+result: success
+run: https://github.com/Pritam10021994/WiFi_Heatmap_Android/actions/runs/50221216130
+----- errors -----
+----- test reports -----
+----- tail -----
+> Task :app:generateReleaseAssets UP-TO-DATE
+> Task :app:mergeReleaseAssets
+> Task :master:collectReleaseDependencies
+> Task :app:compressReleaseAssets FROM-CACHE
+> Task :app:extractReleaseVersionControlInfo
+> Task :master:sdkReleaseDependencyData
+> Task :master:validateSigningRelease
+> Task :master:writeReleaseAppMetadata
+> Task :master:writeReleaseSigningConfigVersions
+> Task :app:collectReleaseDependencies
+> Task :app:sdkReleaseDependencyData
+> Task :app:validateSigningRelease
+> Task :app:writeReleaseAppMetadata
+> Task :app:writeReleaseSigningConfigVersions
+> Task :app:optimizeReleaseResources
+> Task :protocol:compileKotlin
+> Task :protocol:compileJava NO-SOURCE
+> Task :protocol:classes UP-TO-DATE
+> Task :protocol:jar
+> Task :protocol:compileTestKotlin
+> Task :protocol:compileTestJava NO-SOURCE
+> Task :protocol:testClasses UP-TO-DATE
+> Task :app:mergeReleaseNativeLibs
+
+> Task :app:stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so.
+
+> Task :app:extractReleaseNativeSymbolTables FROM-CACHE
+> Task :app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :master:mergeReleaseNativeLibs
+
+> Task :master:stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so.
+
+> Task :master:extractReleaseNativeSymbolTables FROM-CACHE
+> Task :master:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :master:compileReleaseKotlin
+> Task :master:compileReleaseJavaWithJavac
+> Task :master:bundleReleaseClassesToCompileJar
+> Task :master:bundleReleaseClassesToRuntimeJar
+> Task :master:compileReleaseUnitTestKotlin NO-SOURCE
+> Task :master:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :master:processReleaseJavaRes
+> Task :master:processReleaseUnitTestJavaRes NO-SOURCE
+> Task :master:testReleaseUnitTest NO-SOURCE
+> Task :master:dexBuilderRelease FROM-CACHE
+> Task :app:compileReleaseKotlin
+> Task :master:mergeReleaseGlobalSynthetics FROM-CACHE
+> Task :master:mergeReleaseJavaResource
+> Task :protocol:test
+
+> Task :app:compileReleaseKotlin
+w: file:///home/runner/work/WiFi_Heatmap_Android/WiFi_Heatmap_Android/app/src/main/java/com/marquis/wifiheatmap/cd/WifiLink.kt:12:8 'class NetworkInfo : Any, Parcelable' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/WiFi_Heatmap_Android/WiFi_Heatmap_Android/app/src/main/java/com/marquis/wifiheatmap/ui/screens/UxScreen.kt:339:48 'field SSID: String!' is deprecated. Deprecated in Java.
+
+> Task :master:mergeDexRelease
+> Task :app:compileReleaseJavaWithJavac
+> Task :app:bundleReleaseClassesToRuntimeJar
+> Task :app:processReleaseJavaRes
+> Task :app:bundleReleaseClassesToCompileJar
+> Task :master:compileReleaseArtProfile
+> Task :master:packageRelease
+> Task :master:createReleaseApkListingFileRedirect
+> Task :master:assembleRelease
+> Task :app:dexBuilderRelease
+> Task :app:mergeReleaseGlobalSynthetics FROM-CACHE
+> Task :app:mergeReleaseJavaResource
+> Task :app:compileReleaseUnitTestKotlin
+> Task :app:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processReleaseUnitTestJavaRes
+> Task :app:testReleaseUnitTest
+> Task :app:mergeDexRelease
+> Task :app:compileReleaseArtProfile
+> Task :app:packageRelease
+> Task :app:createReleaseApkListingFileRedirect
+> Task :app:assembleRelease
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/build-1797566381631.json
+
+BUILD SUCCESSFUL in 1m 50s
+103 actionable tasks: 74 executed, 29 from cache
