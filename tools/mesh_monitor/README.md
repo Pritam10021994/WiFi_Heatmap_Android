@@ -40,6 +40,10 @@ python mesh_hub.py                 # prints the web-map URL and the Hub URL for 
 3. Use the phones normally, walk between units, change the topology. Every event shows in the timeline; failures get a **logs** link.
 4. Stop on the phones (they save PDF + CSV to `Download`), then `Ctrl+C` the hub. Everything is in `mesh_logs/session_<date>_<time>/`.
 
+The map fits the whole topology in the card: a Daisy chain is drawn left to right, Star and Hybrid top to bottom.
+Mouse wheel or **+ / −** zooms, drag pans, **Fit** or a double-click shows everything again, **⛶** goes full screen.
+Your zoom stays while the map refreshes and resets to Fit when a node moves.
+
 Optional video source on the LAN (to keep the internet out of the video KPI): set the app's *Video source* to
 `http://<laptop>:8080/video?bytes={bytes}`.
 
@@ -63,6 +67,7 @@ Field names were checked on the lab ONT with M1 + M2 joined (2026-12-17): per ag
 `child_rssi` (dBm + 110: 85 → −25 dBm, matching the ONT's own *Show AP Details* page; other scales: `"controllerRssi": "rcpi" | "percent" | "dbm"` in lab.json),
 `child_downlink` / `child_uplink` (backhaul PHY) and `child_last_data_*_in_bps` (backhaul traffic); per client `station_mac`,
 `station_connected_band`, `last_data_*_in_bps`. `station_rssi` (same scale) is 0 for clients the controller has no measurement for yet; those are drawn grey on the outer ring until it reports one.
+The MAC that the ONT's ARP / DHCP table holds for an agent's lab.json IP (its host MAC, e.g. M1 `32:15:77:72:4b:13`) also counts as that agent, never as a client.
 The controller gives agents no IP (`"UNKNOWN"`), so tell the hub which agent is which by MAC: `"mac": "30:bd:13:69:1b:98"` on M1 in lab.json.
 `--find-agents` prints each agent's MAC, model and serial number (the serial is on the AP's label).
 
@@ -83,7 +88,8 @@ for example `S-W`, `D-E`, `H-X`, the IDs of the topology guide. A change of pare
 | Event | From | Log capture |
 |---|---|---|
 | AP steer, band steer (any client) | hub: a client changes node / band between polls; phone: BSSID change | yes |
-| Wi-Fi client left | hub | yes |
+| Wi-Fi client left (missing for more than `leaveGraceSec`, default 20 s; shorter drop-outs only fade the client on the map) | hub | yes |
+| Agent timed out on the controller (meshlog timeout for an agent's own backhaul or host MAC) | ONT controller | yes |
 | Wi-Fi disconnected, gateway / internet ping failure > 20 s, video buffering > 2 s | phone | yes |
 | Topology change, backhaul change, node unreachable | hub | yes |
 | Client joined, Ethernet client joined / left, node back, speed burst, mark | hub / phone | no |

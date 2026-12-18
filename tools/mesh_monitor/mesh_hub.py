@@ -40,14 +40,16 @@ import rtkmap  # noqa: E402
 
 ZONES = {"good": -60, "moderate": -70, "poor": -80}
 FAILURES = {"AP_STEER", "BAND_STEER", "CLIENT_LEAVE", "TOPOLOGY_CHANGE", "BACKHAUL_CHANGE", "NODE_DOWN",
-            "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL", "STEER_REJECTED", "CLIENT_TIMEOUT"}
+            "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL", "STEER_REJECTED", "CLIENT_TIMEOUT",
+            "AGENT_TIMEOUT"}
 LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Client joined", "CLIENT_LEAVE": "Wi-Fi client left",
           "WIRED_JOIN": "Ethernet client joined", "WIRED_LEAVE": "Ethernet client left", "TOPOLOGY_CHANGE": "Topology change",
           "BACKHAUL_CHANGE": "Backhaul change", "NODE_DOWN": "Node unreachable", "NODE_UP": "Node back",
           "WIFI_DISCONNECT": "Wi-Fi disconnected", "WIFI_RECONNECT": "Wi-Fi reconnected", "GATEWAY_PING_FAIL": "Gateway ping failure",
           "INTERNET_PING_FAIL": "Internet ping failure", "VIDEO_STALL": "Video buffering", "ROAM": "Roam (same unit)",
           "THROUGHPUT": "Throughput test", "MARK": "Mark", "CHANNEL_CHANGE": "Channel change",
-          "STEER_REQUEST": "Steering request (BTM accepted)", "STEER_REJECTED": "Steering request rejected", "CLIENT_TIMEOUT": "Client timed out"}
+          "STEER_REQUEST": "Steering request (BTM accepted)", "STEER_REJECTED": "Steering request rejected", "CLIENT_TIMEOUT": "Client timed out",
+          "AGENT_TIMEOUT": "Agent timed out on the controller"}
 # read-only commands run on every online node when a failure event is captured (override with "eventCmds" in lab.json)
 EVENT_CMDS = {
     "iw": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400", "iw dev",
@@ -124,7 +126,14 @@ class Hub:
                 return mc.BSS_MAP[b]
             owner = mc.mac_owner(b, {o["id"]: set(o.get("macs") or []) for o in snap["nodes"]})
             return (owner or "", "")
+        node_macs = {o["id"]: set(o.get("macs") or []) for o in snap["nodes"]}
         for e in self.meshlog.feed(text, bss_info):
+            agent = mc.mac_owner(e["mac"], node_macs)
+            if agent:   # the "station" is a mesh node itself (its backhaul or host MAC), not a client
+                if e["type"] == "CLIENT_TIMEOUT":
+                    self.add("AGENT_TIMEOUT", source="controller", t=e["t"], node=agent, mac=e["mac"],
+                             note=f"{agent} ({e['mac']}) timed out on the controller: backhaul link dropped or the agent stalled")
+                continue
             if e["type"] in ("AP_STEER", "BAND_STEER"):
                 self.ctl_steer[e["mac"]] = e["t"]
             self.add(e["type"], source="controller", t=e["t"], client=names.get(e["mac"]) or e["mac"], mac=e["mac"],
@@ -147,11 +156,18 @@ class Hub:
             prev = self.prev
             # a node that failed this poll keeps its last clients (marked stale) instead of "losing" them
             down = {o["id"] for o in snap["nodes"] if not o.get("online")}
+            # a Wi-Fi client missing for less than leaveGraceSec is kept (faded) instead of a "left" + "joined" pair:
+            # station lists on mesh controllers and power-saving phones drop out for a poll or two
+            grace = float(self.cfg.get("leaveGraceSec", 20)) * 1000
             if prev:
                 have = {c["mac"] for c in snap["clients"]}
                 for c in prev["clients"]:
-                    if c["node"] in down and c["mac"] not in have and not c.get("phoneOnly"):
+                    if c["mac"] in have or c.get("phoneOnly"):
+                        continue
+                    if c["node"] in down:
                         snap["clients"].append(dict(c, stale=True))
+                    elif c.get("medium") != "ethernet" and t - c.get("goneSince", t) < grace:
+                        snap["clients"].append(dict(c, stale=True, goneSince=c.get("goneSince", t)))
             for c in snap["clients"]:
                 c["zone"] = zone(c.get("rssi"), self.zones) if c.get("medium") != "ethernet" else "LAN"
             self.merge_phones(snap)
@@ -224,8 +240,11 @@ class Hub:
                              rssi=c.get("rssi"), note=f"RSSI before {o.get('rssi')} dBm")
         for mac, o in ac.items():
             if mac not in bc:
+                note = f"last RSSI {o.get('rssi')} dBm" if o.get("rssi") is not None else ""
+                if o.get("goneSince"):
+                    note = (note + f", not seen since {hhmmss(o['goneSince'])}").lstrip(", ")
                 self.add("WIRED_LEAVE" if o.get("medium") == "ethernet" else "CLIENT_LEAVE", client=o.get("name") or mac, mac=mac,
-                         node=o["node"], rssi=o.get("rssi"), note=f"last RSSI {o.get('rssi')} dBm" if o.get("rssi") is not None else "")
+                         node=o["node"], rssi=o.get("rssi"), note=note, t=o.get("goneSince"))
 
     # ------------------------------------------------------------------ events
     def add(self, typ, source="hub", t=None, node="", client="", mac="", frm="", to="", rssi=None, note="", duration=None):

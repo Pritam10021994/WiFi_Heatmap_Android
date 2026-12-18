@@ -111,6 +111,35 @@ class Events(unittest.TestCase):
             self.assertEqual(folder, pf[0]["folder"])
             self.assertTrue((h.session / "events" / folder / "phone_Moto" / "logcat.txt").exists())
 
+    def test_short_dropout_is_not_a_leave_and_agent_mac_is_not_a_client(self):
+        """Lab 2026-12-18: one phone 'left' and 'joined' every 30-40 s, and M1's host MAC was reported as a timed-out client."""
+        with tempfile.TemporaryDirectory() as d:
+            h = hub.Hub({"interval": 5, "logAfterSec": 0.1, "leaveGraceSec": 20}, d, demo=True)
+            nodes = [{"id": "ONT", "role": "controller", "online": True, "parent": None},
+                     {"id": "M1", "role": "agent", "online": True, "parent": "ONT", "backhaul": {"type": "wifi"}, "macs": ["32:15:77:72:4b:13"]}]
+            c = {"mac": "72:9f:08:59:74:ed", "name": "Phone", "node": "M1", "band": "5G", "rssi": -60, "medium": "wifi"}
+            t = [1_000_000]
+            real, hub.now_ms = hub.now_ms, lambda: t[0]
+            self.addCleanup(setattr, hub, "now_ms", real)
+            for present in (1, 0, 0, 1, 0, 1):     # gone for 10 s at most: no events
+                h.ingest({"nodes": nodes, "clients": [dict(c)] if present else [], "topology": {}})
+                t[0] += 5000
+            self.assertEqual([e["type"] for e in h.events], [])
+            self.assertTrue(any(x.get("stale") for x in h.prev["clients"]) is False)
+            for _ in range(6):                        # gone for good: one leave, dated when it vanished
+                h.ingest({"nodes": nodes, "clients": [], "topology": {}})
+                t[0] += 5000
+            lv = [e for e in h.events if e["type"] == "CLIENT_LEAVE"]
+            self.assertEqual(len(lv), 1)
+            self.assertEqual(lv[0]["t"], 1_000_000 + 6 * 5000)
+            self.assertNotIn("CLIENT_JOIN", [e["type"] for e in h.events])
+            # controller timeout for the agent's own MAC -> agent event on M1, not a client failure
+            log = "[2026-12-18 09:10:01] [Mesh] STA 32:15:77:72:4b:13 leave - Timeout.\n"
+            h.meshlog.start = 0
+            h.controller_events(log, {"nodes": nodes, "clients": []})
+            ag = [e for e in h.events if e["type"] in ("AGENT_TIMEOUT", "CLIENT_TIMEOUT")]
+            self.assertEqual([(e["type"], e["node"]) for e in ag], [("AGENT_TIMEOUT", "M1")])
+
     def test_zones(self):
         self.assertEqual([hub.zone(r) for r in (-55, -60, -65, -75, -85, None)], ["GOOD", "GOOD", "MODERATE", "POOR", "BAD", "NONE"])
 
@@ -332,6 +361,21 @@ class Controller(unittest.TestCase):
         self.assertTrue(n["M1"]["online"])
         self.assertEqual(n["M1"]["parent"], "ONT")
         self.assertEqual([(c["node"], c["rssi"]) for c in snap["clients"]], [("M1", -52)])
+
+    def test_agent_host_mac_from_dhcp_is_the_agent_not_a_client(self):
+        j = {"mac_address": "909f225c2a58", "child_devices": [{"mac_address": "3015775a4b0c", "ip_addr": "UNKNOWN",
+             "station_info": [{"station_mac": "321577724b13", "station_rssi": 60}, {"station_mac": "729f085974ed", "station_rssi": 60}]}]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "parent": None, "driver": "iw"},
+                {"id": "M1", "ip": "192.168.1.2", "parent": "auto", "mac": "30:15:77:5a:4b:0c"}]
+        raw = {"ONT": {"ifaddr": "br0 90:9f:22:5c:2a:58", "meshtopo": json.dumps(j)}, "M1": {"error": "TimeoutError"}}
+        snap = {"nodes": [{"id": "ONT", "ip": "192.168.1.1", "role": "controller", "online": True, "parent": None},
+                          {"id": "M1", "ip": "192.168.1.2", "role": "agent", "online": False, "parent": "auto"}], "clients": [],
+                "_ip": {"32:15:77:72:4b:13": "192.168.1.2"}, "_names": {}}
+        mc.BH_SEEN.clear()
+        mc.resolve_topology({}, [N(c) for c in cfgs], raw, snap)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertIn("32:15:77:72:4b:13", n["M1"]["macs"])
+        self.assertEqual([c["mac"] for c in snap["clients"]], ["72:9f:08:59:74:ed"])
 
 
 if __name__ == "__main__":

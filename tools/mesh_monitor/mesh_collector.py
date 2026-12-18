@@ -764,6 +764,9 @@ def resolve_topology(cfg, nodes, raw, snap):
     node_macs, fdbs = {}, {}
     for nid, c in cfgs.items():   # MACs given in lab.json count even when the node can't be reached
         node_macs[nid] = {m.lower() for m in ([c.get("mac")] if c.get("mac") else []) + list(c.get("macs", [])) + ([c["bstaMac"]] if c.get("bstaMac") else [])}
+    for nid, c in cfgs.items():   # the MAC the ONT's ARP/DHCP table has for a node's IP is that node too (agent host MAC)
+        if c.get("ip") and not is_root(c):
+            node_macs[nid] |= {m for m, ip in snap.get("_ip", {}).items() if ip == c["ip"]}
     for nid, sec in raw.items():
         if "error" in sec:
             continue
@@ -872,6 +875,8 @@ def resolve_topology(cfg, nodes, raw, snap):
     for c in snap["clients"]:
         c.setdefault("medium", "wifi")
     snap.pop("_ip", None); snap.pop("_names", None)
+    for nid, o in outs.items():   # every MAC known to belong to a node, so the hub never reports a node as a client
+        o["macs"] = sorted(set(o.get("macs") or []) | node_macs.get(nid, set()))
     snap["topology"] = classify(snap["nodes"])
 
 

@@ -20,7 +20,13 @@
   @media (max-width:1100px) { main { grid-template-columns:1fr; } }
   .card { background:var(--s1); border:1px solid var(--ol); border-radius:16px; padding:12px 14px; }
   .card h2 { font-size:13px; letter-spacing:.06em; color:var(--mu); margin:0 0 8px; font-weight:650; text-transform:uppercase; }
-  #map { width:100%; height:auto; display:block; min-height:420px; }
+  .mapwrap { position:relative; }
+  #map { width:100%; height:clamp(340px, 60vh, 760px); display:block; cursor:grab; touch-action:none; user-select:none; }
+  #map.drag { cursor:grabbing; }
+  .mapwrap:fullscreen { background:var(--s1); padding:10px; }
+  .mapwrap:fullscreen #map { height:calc(100vh - 20px); }
+  .zoom { position:absolute; top:6px; right:6px; display:flex; gap:4px; }
+  .zoom button { padding:3px 9px; font-size:13px; border-radius:8px; background:#0b1220cc; }
   .legend { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12px; color:var(--mu); margin-top:6px; }
   .sw { display:inline-block; width:12px; height:12px; border-radius:50%; vertical-align:-2px; margin-right:5px; }
   .ln { display:inline-block; width:28px; border-top:2px solid var(--tx); vertical-align:middle; margin-right:5px; }
@@ -63,7 +69,15 @@
 <main>
   <section>
     <div class="card">
-      <svg id="map" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMin meet"></svg>
+      <div class="mapwrap" id="mapwrap">
+        <svg id="map" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="zoom">
+          <button id="zIn" title="Zoom in (or mouse wheel)">+</button>
+          <button id="zOut" title="Zoom out">−</button>
+          <button id="zFit" title="Fit the whole topology (or double-click the map)">Fit</button>
+          <button id="zFull" title="Full screen">⛶</button>
+        </div>
+      </div>
       <div class="legend">
         <span><i class="sw" style="background:var(--good)"></i>Good ≥ <span class="zg"></span> dBm</span>
         <span><i class="sw" style="background:var(--mod)"></i>Moderate ≥ <span class="zm"></span></span>
@@ -124,23 +138,44 @@ function layout(nodes) {
   const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
   const root = nodes.find(n => n.role === "controller") || nodes[0];
   const kids = {}; nodes.forEach(n => { if (n !== root) { const p = byId[n.parent] ? n.parent : root.id; (kids[p] = kids[p] || []).push(n.id); } });
-  const pos = {}; let slot = 0, maxD = 0;
+  const at = {}; let slot = 0, maxD = 0;
   (function place(id, d) {
     maxD = Math.max(maxD, d);
     const ks = kids[id] || [];
-    if (!ks.length) { pos[id] = { x: slot++ * SLOT, y: d * LEVEL }; return; }
+    if (!ks.length) { at[id] = { s: slot++, d }; return; }
     ks.forEach(k => place(k, d + 1));
-    pos[id] = { x: (pos[ks[0]].x + pos[ks[ks.length - 1]].x) / 2, y: d * LEVEL };
+    at[id] = { s: (at[ks[0]].s + at[ks[ks.length - 1]].s) / 2, d };
   })(root.id, 0);
-  nodes.forEach(n => { if (!pos[n.id]) pos[n.id] = { x: slot++ * SLOT, y: LEVEL }; });   // disconnected
-  return { pos, width: Math.max(1, slot) * SLOT, height: (maxD + 1) * LEVEL, root };
+  nodes.forEach(n => { if (!at[n.id]) at[n.id] = { s: slot++, d: 1 }; });   // disconnected
+  // a chain that is deeper than it is wide (Daisy) is drawn left to right so it fits a wide screen
+  const horiz = maxD + 1 > Math.max(1, slot);
+  const pos = {};
+  Object.entries(at).forEach(([id, q]) => pos[id] = horiz ? { x: q.d * LEVEL, y: q.s * SLOT } : { x: q.s * SLOT, y: q.d * LEVEL });
+  return { pos, root, horiz };
 }
 
+// widest free angle around a node, away from its backhaul lines, so clients don't sit on the lines
+function freeArc(p, others) {
+  if (!others.length) return [-90, 270];
+  const dirs = others.map(o => (Math.atan2(o.y - p.y, o.x - p.x) * 180 / Math.PI + 360) % 360).sort((a, b) => a - b);
+  let best = [dirs[dirs.length - 1], dirs[0] + 360];
+  for (let i = 1; i < dirs.length; i++) if (dirs[i] - dirs[i - 1] > best[1] - best[0]) best = [dirs[i - 1], dirs[i]];
+  const m = Math.min(25, (best[1] - best[0]) / 6);
+  return [best[0] + m, best[1] - m];
+}
+
+let fit = null, view = null, topoKey = "";
+function applyView() { const v = view || fit; if (v) $("map").setAttribute("viewBox", `${v.x} ${v.y} ${v.w} ${v.h}`); }
+
 function draw() {
-  const svg = $("map"), nodes = S.nodes.filter(n => n.online || n.drawAnyway || n.role === "controller" || true);
-  if (!nodes.length) { svg.innerHTML = `<text x="500" y="300" fill="#94a3b8" text-anchor="middle">Waiting for the first poll…</text>`; return; }
-  const L = layout(nodes), pad = 200;
-  svg.setAttribute("viewBox", `${-pad} ${-pad + 20} ${L.width - SLOT + 2 * pad + 40} ${L.height - LEVEL + 2 * pad + 60}`);
+  const svg = $("map"), nodes = S.nodes;
+  if (!nodes.length) { svg.setAttribute("viewBox", "0 0 1000 600"); svg.innerHTML = `<text x="500" y="300" fill="#94a3b8" text-anchor="middle">Waiting for the first poll…</text>`; return; }
+  const L = layout(nodes);
+  const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  const grow = (x, y, r = 0) => { box.x0 = Math.min(box.x0, x - r); box.y0 = Math.min(box.y0, y - r); box.x1 = Math.max(box.x1, x + r); box.y1 = Math.max(box.y1, y + r); };
+  const links = {}; nodes.forEach(n => links[n.id] = []);
+  nodes.forEach(n => { if (n.role !== "controller" && L.pos[n.parent]) { links[n.id].push(L.pos[n.parent]); links[n.parent].push(L.pos[n.id]); } });
+  nodes.forEach(n => { const p = L.pos[n.id]; grow(p.x, p.y, R[3] + 4); grow(p.x, p.y - R[3] - 26); });
   let g = "";
   // rings
   nodes.forEach(n => {
@@ -164,12 +199,15 @@ function draw() {
     const p = L.pos[nid]; if (!p) return;
     const wifi = cs.filter(c => c.medium !== "ethernet").sort((a, b) => a.mac < b.mac ? -1 : 1);
     const wired = cs.filter(c => c.medium === "ethernet").sort((a, b) => a.mac < b.mac ? -1 : 1);
-    const hasParent = nodes.find(n => n.id === nid)?.role !== "controller";
-    // keep clients off the backhaul lines: the ONT's children hang below it, an agent's parent is above it
-    const arcStart = hasParent ? -20 : 160, arcEnd = hasParent ? 200 : 380;
+    const [arcStart, arcEnd] = freeArc(p, links[nid] || []);
     wifi.forEach((c, i) => {
-      const ang = (arcStart + (arcEnd - arcStart) * (wifi.length === 1 ? 0.5 : (i + 0.5) / wifi.length)) * Math.PI / 180;
+      // leave a gap in the middle of the arc for the Ethernet clients' cable
+      const gap = wired.length ? 36 : 0, mid = (arcStart + arcEnd) / 2;
+      let deg = arcStart + (arcEnd - arcStart - gap) * (wifi.length === 1 && !gap ? 0.5 : (i + 0.5) / wifi.length);
+      if (gap && deg > mid - gap / 2) deg += gap;
+      const ang = deg * Math.PI / 180;
       const rr = c.rssi != null ? radiusOf(c.rssi) : R[3] - 4, x = p.x + rr * Math.cos(ang), y = p.y + rr * Math.sin(ang);
+      grow(x - 46, y - 24); grow(x + 46, y + 24);
       const z = c.zone || zoneOf(c.rssi), col = COL[z], phone = !!c.phone, roam = lastRoam[c.mac] && Date.now() - lastRoam[c.mac] < 15000;
       g += `<line x1="${p.x}" y1="${p.y}" x2="${x}" y2="${y}" stroke="${col}" stroke-width="1.6" stroke-dasharray="5 4" opacity=".85"/>`;
       if (phone) g += `<rect x="${x - 9}" y="${y - 9}" width="18" height="18" transform="rotate(45 ${x} ${y})" fill="${col}" stroke="#fff" stroke-width="2"/>`;
@@ -180,12 +218,15 @@ function draw() {
       g += `<circle cx="${x}" cy="${y}" r="12" fill="transparent"><title>${esc(nm)} ${esc(c.mac)}\n${esc(c.ip || "")}\n${esc(c.node)} ${esc(c.band || "")} ch${c.channel ?? "?"}\nRSSI ${c.rssi} dBm (${ZLABEL[z]})\nPHY ${c.phyDownMbps ?? "-"} / ${c.phyUpMbps ?? "-"} Mb/s${phone ? "\nTest 6 phone" : ""}</title></circle>`;
     });
     wired.forEach((c, i) => {
-      const spread = Math.min(150, 50 * wired.length), off = wired.length === 1 ? 0 : -spread / 2 + spread * i / (wired.length - 1);
-      // agents: below the rings; the ONT (children below it): to its left
-      const x = hasParent ? p.x + off : p.x - R[3] - 62, y = hasParent ? p.y + R[3] + 52 : p.y + off;
+      // outside the rings, in the middle of the free side, spread across it
+      const mid = (arcStart + arcEnd) / 2 * Math.PI / 180, ux = Math.cos(mid), uy = Math.sin(mid);
+      const spread = Math.min(220, 70 * (wired.length - 1)), off = wired.length === 1 ? 0 : -spread / 2 + spread * i / (wired.length - 1);
+      const dist = R[3] + 46 + (uy < -0.3 ? 30 : 0);   // clear of the node's label when it points up
+      const x = p.x + ux * dist - uy * off, y = p.y + uy * dist + ux * off;
+      grow(x, y, 34);
       g += `<line x1="${p.x}" y1="${p.y}" x2="${x}" y2="${y}" stroke="#cbd5e1" stroke-width="2"/>`;
       g += `<rect x="${x - 10}" y="${y - 8}" width="20" height="14" rx="3" fill="#cbd5e1"/><rect x="${x - 4}" y="${y + 6}" width="8" height="4" fill="#cbd5e1"/>`;
-      g += `<text x="${x}" y="${y + 24}" fill="#cbd5e1" font-size="11" text-anchor="middle">${esc(c.name || c.mac.slice(-8))}</text>`;
+      g += `<text x="${x}" y="${y + 24}" fill="#cbd5e1" font-size="11" text-anchor="middle" stroke="#111827" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${esc(c.name || c.mac.slice(-8))}</text>`;
       g += `<rect x="${x - 12}" y="${y - 10}" width="24" height="22" fill="transparent"><title>${esc(c.name || "")} ${esc(c.mac)}\n${esc(c.ip || "")}\nEthernet on ${esc(c.node)} port ${esc(c.port || "?")}</title></rect>`;
     });
   });
@@ -195,11 +236,44 @@ function draw() {
     const nc = (S.clients || []).filter(c => c.node === n.id).length;
     g += `<circle cx="${p.x}" cy="${p.y}" r="${NODE_R}" fill="${n.online ? (root ? "#1e3a8a" : "#0f766e") : "#3f1d1d"}" stroke="${n.online ? "#e2e8f0" : "#ef4444"}" stroke-width="2.5"/>`;
     g += `<text x="${p.x}" y="${p.y + 5}" fill="#fff" font-size="14" font-weight="700" text-anchor="middle">${esc(n.id)}</text>`;
-    g += `<text x="${p.x}" y="${p.y - R[3] - 10}" fill="#94a3b8" font-size="12" text-anchor="middle">${n.online ? `${nc} clients${n.servedDownMbps != null ? " · ↓" + f1(n.servedDownMbps) + " Mb/s" : ""}` : "UNREACHABLE"}</text>`;
+    g += `<text x="${p.x}" y="${p.y - R[3] - 10}" fill="#94a3b8" font-size="12" text-anchor="middle" stroke="#111827" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${n.online ? `${nc} clients${n.servedDownMbps != null ? " · ↓" + f1(n.servedDownMbps) + " Mb/s" : ""}` : "UNREACHABLE"}</text>`;
     g += `<circle cx="${p.x}" cy="${p.y}" r="${NODE_R}" fill="transparent"><title>${esc(n.id)} ${esc(n.ip)} (${esc(n.role)})\n${(n.radios || []).map(r => `${r.band} ch${r.channel ?? "?"} ${r.bw ? r.bw + " MHz" : ""} util ${r.utilPct ?? "-"}%`).join("\n")}\nCPU ${n.cpuPct ?? "-"}% mem ${n.memPct ?? "-"}%${n.error ? "\n" + n.error : ""}</title></circle>`;
   });
   svg.innerHTML = g;
+  // fit everything with a small margin; a lone node is not blown up to fill the card
+  const M = 24, w = Math.max(900, box.x1 - box.x0 + 2 * M), h = Math.max(520, box.y1 - box.y0 + 2 * M);
+  fit = { x: (box.x0 + box.x1 - w) / 2, y: (box.y0 + box.y1 - h) / 2, w, h };
+  const key = nodes.map(n => n.id + ">" + (n.parent || "")).join(",");
+  if (key !== topoKey) { topoKey = key; view = null; }   // topology changed: show all of it again
+  applyView();
 }
+
+(function zoomPan() {
+  const svg = $("map");
+  const toVB = (cx, cy) => { const pt = svg.createSVGPoint(); pt.x = cx; pt.y = cy; return pt.matrixTransform(svg.getScreenCTM().inverse()); };
+  function zoom(k, cx, cy) {
+    const v = view || fit; if (!v) return;
+    k = Math.min(Math.max(k, fit.w / 8 / v.w), fit.w * 3 / v.w);
+    const c = cx == null ? { x: v.x + v.w / 2, y: v.y + v.h / 2 } : toVB(cx, cy);
+    view = { x: c.x - (c.x - v.x) * k, y: c.y - (c.y - v.y) * k, w: v.w * k, h: v.h * k };
+    applyView();
+  }
+  svg.addEventListener("wheel", e => { e.preventDefault(); zoom(e.deltaY < 0 ? 0.85 : 1 / 0.85, e.clientX, e.clientY); }, { passive: false });
+  let drag = null;
+  svg.addEventListener("pointerdown", e => { if (!fit) return; drag = { x: e.clientX, y: e.clientY, v: { ...(view || fit) }, s: svg.getScreenCTM().a }; svg.setPointerCapture(e.pointerId); svg.classList.add("drag"); });
+  svg.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = (e.clientX - drag.x) / drag.s, dy = (e.clientY - drag.y) / drag.s;
+    if (Math.abs(dx) + Math.abs(dy) < 2 && !view) return;
+    view = { ...drag.v, x: drag.v.x - dx, y: drag.v.y - dy }; applyView();
+  });
+  const end = () => { drag = null; svg.classList.remove("drag"); };
+  svg.addEventListener("pointerup", end); svg.addEventListener("pointercancel", end);
+  svg.addEventListener("dblclick", () => { view = null; applyView(); });
+  $("zIn").onclick = () => zoom(0.8); $("zOut").onclick = () => zoom(1.25);
+  $("zFit").onclick = () => { view = null; applyView(); };
+  $("zFull").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("mapwrap").requestFullscreen?.();
+})();
 
 function tables() {
   const cs = [...S.clients].sort((a, b) => (a.node + a.medium + (a.name || a.mac)).localeCompare(b.node + b.medium + (b.name || b.mac)));
@@ -274,7 +348,7 @@ async function poll() {
     S = await r.json();
     S.clients = S.clients || []; S.nodes = S.nodes || [];
     events(); header(); draw(); tables(); phones();
-  } catch (e) { $("upd").textContent = "hub not reachable – is mesh_hub.py running?"; }
+  } catch (e) { console.error(e); $("upd").textContent = "hub not reachable – is mesh_hub.py running?"; }
   setTimeout(poll, 2000);
 }
 $("onlyFail").onchange = () => S && events();
