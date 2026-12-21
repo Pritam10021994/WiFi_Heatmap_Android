@@ -590,6 +590,55 @@ phy#0
         self.assertEqual([(c["mac"], c["node"], c["medium"]) for c in snap["clients"]], [("04:7c:16:f7:ca:28", "ONT", "ethernet")])
         self.assertEqual(snap["topology"]["shape"], "Hybrid")
 
+    def test_second_gateway_traffic_rates(self):
+        """Wired client rate from its bridge port's counters, the ONT -> M1 link from the ONT's station counters, deeper
+        links from the controller's byte counters, and M1's own clients = its link minus its children's links."""
+        rid = lambda mac: int.from_bytes(bytes.fromhex(mac.replace(":", "")), "little")
+        gw, a3, a2, a4 = "90:f0:4c:43:a2:80", "78:bb:5c:a2:a8:50", "78:bb:5c:a7:90:e0", "78:bb:5c:a9:93:00"
+        MB = 1_250_000      # bytes in 10 s at 1 Mb/s
+
+        def raw_at(k):
+            link = lambda to, up, rx: {"router-id": rid(to), "medium": "wifi-5", "state": "active", "to-gateway": up,
+                                       "data-rate-tx": 2401000, "data-rate-rx": 2401000, "stat-sample-time-ms": 1000 + 10000 * k,
+                                       "total-bytes-rx": 5 * MB + rx * k, "total-bytes-tx": 3 * MB + MB * k}
+            ap = lambda mac, ip, nh, links, g=False: {str(rid(mac)): {"ip-address": ip, "mac-address": mac, "online": True, "gateway": g,
+                                                                     "next-hop": rid(nh) if nh else 0, "links": links}}
+            j = {"aps": [ap(a3, "192.168.1.3", gw, [link(gw, True, 20 * MB)]), ap(a2, "192.168.1.2", a3, [link(a3, True, 5 * MB)]),
+                         ap(a4, "192.168.1.4", a3, [link(a3, True, 2 * MB)]), ap(gw, "192.168.1.1", None, [], g=True)]}
+            sta = (f"Station 92:bb:5c:a2:a8:5a (on wlan1-5.sta2)\n\trx bytes:\t{9 * MB + 4 * MB * k}\n\ttx bytes:\t{7 * MB + 20 * MB * k}\n"
+                   "\tsignal:  \t-18 [-25, -19] dBm\n\ttx bitrate:\t36.0 MBit/s\n\trx bitrate:\t6.0 MBit/s\n")
+            iwdev = ("phy#1\n\tInterface wlan1-5.sta2\n\t\taddr a6:f0:4c:43:a2:8a\n\t\ttype AP/VLAN\n\t\tchannel 64 (5320 MHz), width: 160 MHz\n"
+                     "\tInterface wlan1-0\n\t\taddr 92:f0:4c:43:a2:8a\n\t\ttype AP\n\t\tchannel 64 (5320 MHz), width: 160 MHz\n")
+            dev = lambda name, rx, tx: f"{name}: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\n"
+            netdev = "Inter-|\n face |bytes\n" + dev("eth1.0", MB + MB * k, MB + 10 * MB * k) + dev("eth1", 0, 0) \
+                + dev("wlan1-5.sta2", 0, 50 * MB * k) + dev("wlan1-0", 0, 0)
+            return {"ONT": {"iwdev": iwdev, "sta_wlan1-5.sta2": sta, "meshnwa": json.dumps(j), "ifaddr": "br-lan 90:f0:4c:43:a2:80",
+                            "netdev": netdev, "brmacs": ("port no\tmac addr\t\tis local?\tageing timer\n  4\t04:7c:16:f7:ca:28\tno\t\t   0.02\n"
+                                                         " 11\t92:bb:5c:a2:a8:5a\tno\t\t   0.06\n"),
+                            "brports": "eth1.0 4\nwlan1-5.sta2.10 11",
+                            "arp": "IP address HW type Flags HW address Mask Device\n192.168.1.5 0x1 0x2 04:7c:16:f7:ca:28 * br-lan\n"}}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "driver": "iw", "radios": "auto", "parent": None},
+                {"id": "M1", "ip": "192.168.1.3", "ssh": False}, {"id": "M2", "ip": "192.168.1.2", "ssh": False},
+                {"id": "M3", "ip": "192.168.1.4", "ssh": False}]
+        nodes = [mc.Node(c) for c in cfgs]
+        mc.NWA_METER.__init__()
+        for k in (0, 1):
+            raw = raw_at(k)
+            for x in nodes[1:]:
+                raw[x.cfg["id"]] = x.poll()
+            if k:
+                nodes[0].prev_t -= 10          # the second poll is 10 s later
+            mc.BH_SEEN.clear()
+            snap = mc.build({}, nodes, raw)
+        n = {o["id"]: o for o in snap["nodes"]}
+        laptop = next(c for c in snap["clients"] if c["mac"] == "04:7c:16:f7:ca:28")
+        self.assertEqual((laptop["port"], laptop["downMbps"], laptop["upMbps"]), ("eth1.0", 10.0, 1.0))
+        self.assertEqual((n["ONT"]["servedDownMbps"], n["ONT"]["servedUpMbps"]), (10.0, 1.0))   # backhaul to M1 is not "served"
+        self.assertEqual((n["M1"]["backhaul"]["downMbps"], n["M1"]["backhaul"]["upMbps"]), (20.0, 4.0))
+        self.assertEqual((n["M2"]["backhaul"]["downMbps"], n["M3"]["backhaul"]["downMbps"]), (5.0, 2.0))
+        self.assertEqual(n["M1"]["servedDownMbps"], 13.0)
+        self.assertEqual((n["M2"]["servedDownMbps"], n["M3"]["servedDownMbps"]), (5.0, 2.0))
+
 
 if __name__ == "__main__":
     unittest.main()

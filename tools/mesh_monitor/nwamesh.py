@@ -148,6 +148,9 @@ def _device(mac, a, parent, depth):
                     bh["rssi"] = r
             elif med:
                 bh = {"type": "wired", "port": l.get("ifname") or l.get("port"), "linkMbps": _mbps(l.get("data-rate-tx")) or 1000}
+            if l.get("total-bytes-rx") is not None:     # the agent's own counters for this link: rx = towards the agent
+                bh["_bytes"] = (rtkmap._num(l.get("total-bytes-rx")) or 0, rtkmap._num(l.get("total-bytes-tx")) or 0,
+                                rtkmap._num(l.get("stat-sample-time-ms")))
             bh["quality"] = a.get("backhaul-quality")
             bh["costToGateway"] = a.get("cost-to-gateway")
     ip = str(a.get("ip-address") or "")
@@ -155,6 +158,28 @@ def _device(mac, a, parent, depth):
             "model": a.get("hw-model") or a.get("hostname") or "", "serial": a.get("serial-num") or "",
             "parent": parent, "depth": depth, "stations": stations, "lan": lan, "backhaul": bh,
             "version": a.get("software-version") or ""}
+
+
+class LinkMeter:
+    """Throughput of each backhaul link from the controller's byte counters (total-bytes-rx/tx), over the agent's own
+    sample time when it gives one. The file is refreshed every few seconds, so an unchanged sample keeps the last rate."""
+    def __init__(self):
+        self.prev, self.last = {}, {}
+
+    def apply(self, key, bh, now_ms):
+        b = bh.pop("_bytes", None) if isinstance(bh, dict) else None
+        if not b or bh.get("downMbps") is not None:
+            return
+        rx, tx, t = b[0], b[1], b[2] if b[2] else now_ms
+        p = self.prev.get(key)
+        if p and t > p[2] and rx >= p[0] and tx >= p[1]:
+            dt = (t - p[2]) / 1000
+            self.last[key] = (round((rx - p[0]) * 8 / dt / 1e6, 2), round((tx - p[1]) * 8 / dt / 1e6, 2), now_ms)
+        if not p or t != p[2]:
+            self.prev[key] = (rx, tx, t)
+        last = self.last.get(key)
+        if last and now_ms - last[2] < 60000:
+            bh["downMbps"], bh["upMbps"] = last[0], last[1]
 
 
 USSA = re.compile(r"reported client=\[([0-9a-fA-F:]{17})\] (assoc|disassoc) on vap=\[([^\]]+)\](?:, reason code=\[(\d+)\])?")

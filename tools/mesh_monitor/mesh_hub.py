@@ -419,7 +419,7 @@ class Sim:
             par, typ = links[nid]
             bh = {"type": typ, "detectedBy": "simulated"}
             if typ == "wifi":
-                bh.update(band="5G", rssi=-55 - 6 * i + self.r.randint(-3, 3), phyRateMbps=1201, mcs=9, nss=2, bw=80)
+                bh.update(band="5G", rssi=-55 - 6 * i + self.r.randint(-3, 3), phyRateMbps=1201, mcs=9, nss=2, bw=80, downMbps=round(self.r.uniform(5, 150), 1), upMbps=round(self.r.uniform(1, 20), 1))
             else:
                 bh.update(linkMbps=1000, port="eth1")
             nodes.append({"id": nid, "ip": f"192.168.1.{i + 2}", "role": "agent", "parent": par, "online": not (self.k % 37 == 0 and nid == "M2"),
@@ -436,7 +436,8 @@ class Sim:
             out.append(dict(c, ip="192.168.1.%d" % (100 + self.clients.index(c)), medium="wifi", phyDownMbps=self.r.choice([287, 576, 864, 1201]),
                             phyUpMbps=self.r.choice([144, 288, 576]), std="11ax", channel=44 if c["band"] == "5G" else 1))
         for w in self.wired:
-            out.append(dict(w, medium="ethernet", band="LAN", ip="192.168.1.%d" % (60 + self.wired.index(w)), rssi=None, port="lan2"))
+            out.append(dict(w, medium="ethernet", band="LAN", ip="192.168.1.%d" % (60 + self.wired.index(w)), rssi=None, port="lan2",
+                            downMbps=round(self.r.uniform(1, 40), 1), upMbps=round(self.r.uniform(0.2, 5), 1)))
         snap = {"source": "demo", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(), "nodes": nodes, "clients": out}
         snap["topology"] = mc.classify(nodes)
         return snap

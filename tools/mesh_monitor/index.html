@@ -190,8 +190,10 @@ function draw() {
     const col = wifi ? COL[zoneOf(bh.rssi)] : bh.type === "wired" ? "#e2e8f0" : "#64748b";
     g += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${col}" stroke-width="4" ${wifi || bh.type === "unknown" ? 'stroke-dasharray="12 8"' : ""} opacity="${n.online ? 0.9 : 0.3}"><title>${esc(n.parent)} → ${esc(n.id)}: ${esc(bh.type)} ${esc(bh.detectedBy || "")}</title></line>`;
     const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-    const txt = wifi ? `Wi-Fi ${bh.band || ""} ${bh.rssi != null ? bh.rssi + " dBm" : ""} ${bh.phyRateMbps ? Math.round(bh.phyRateMbps) + " Mb/s" : ""}` : bh.type === "wired" ? `Ethernet ${bh.port || ""}` : "backhaul ?";
-    g += `<rect x="${mx - 78}" y="${my - 12}" width="156" height="22" rx="11" fill="#0b1220" stroke="${col}" stroke-opacity=".6"/><text x="${mx}" y="${my + 4}" fill="${col}" font-size="12" text-anchor="middle">${esc(txt.trim())}</text>`;
+    const flow = bh.downMbps != null ? `↓${f1(bh.downMbps)} ↑${f1(bh.upMbps)} Mb/s now` : "";
+    const txt = (wifi ? `Wi-Fi ${bh.band || ""} ${bh.rssi != null ? bh.rssi + " dBm" : ""} ${bh.phyRateMbps ? Math.round(bh.phyRateMbps) + " Mb/s" : ""}` : bh.type === "wired" ? `Ethernet ${bh.port || ""}` : "backhaul ?").trim();
+    if (flow) g += `<text x="${mx}" y="${my - 17}" fill="#93c5fd" font-size="11" text-anchor="middle" stroke="#111827" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${flow}<title>Traffic on this link now (↓ towards ${esc(n.id)}, ↑ back)</title></text>`;
+    g += `<rect x="${mx - 78}" y="${my - 12}" width="156" height="22" rx="11" fill="#0b1220" stroke="${col}" stroke-opacity=".6"/><text x="${mx}" y="${my + 4}" fill="${col}" font-size="12" text-anchor="middle">${esc(txt)}</text>`;
   });
   // clients
   const per = {}; S.clients.forEach(c => (per[c.node] = per[c.node] || []).push(c));
@@ -227,7 +229,8 @@ function draw() {
       g += `<line x1="${p.x}" y1="${p.y}" x2="${x}" y2="${y}" stroke="#cbd5e1" stroke-width="2"/>`;
       g += `<rect x="${x - 10}" y="${y - 8}" width="20" height="14" rx="3" fill="#cbd5e1"/><rect x="${x - 4}" y="${y + 6}" width="8" height="4" fill="#cbd5e1"/>`;
       g += `<text x="${x}" y="${y + 24}" fill="#cbd5e1" font-size="11" text-anchor="middle" stroke="#111827" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${esc(c.name || c.mac.slice(-8))}</text>`;
-      g += `<rect x="${x - 12}" y="${y - 10}" width="24" height="22" fill="transparent"><title>${esc(c.name || "")} ${esc(c.mac)}\n${esc(c.ip || "")}\nEthernet on ${esc(c.node)} port ${esc(c.port || "?")}</title></rect>`;
+      if (c.downMbps != null) g += `<text x="${x}" y="${y + 38}" fill="#93c5fd" font-size="11" text-anchor="middle" stroke="#111827" stroke-width="4" stroke-linejoin="round" paint-order="stroke">↓${f1(c.downMbps)} ↑${f1(c.upMbps)} Mb/s</text>`;
+      g += `<rect x="${x - 12}" y="${y - 10}" width="24" height="22" fill="transparent"><title>${esc(c.name || "")} ${esc(c.mac)}\n${esc(c.ip || "")}\nEthernet on ${esc(c.node)} port ${esc(c.port || "?")}\n${traffic(c)}</title></rect>`;
     });
   });
   // nodes on top
@@ -275,14 +278,20 @@ function draw() {
   $("zFull").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("mapwrap").requestFullscreen?.();
 })();
 
+function traffic(c) {
+  if (c.downMbps != null) return `${f1(c.downMbps)} / ${f1(c.upMbps)}`;
+  if (c.portDownMbps != null) return `port ${f1(c.portDownMbps)} / ${f1(c.portUpMbps)} (shared by ${c.portShared})`;
+  return c.medium === "ethernet" ? "- (no port counters)" : "-";
+}
+
 function tables() {
   const cs = [...S.clients].sort((a, b) => (a.node + a.medium + (a.name || a.mac)).localeCompare(b.node + b.medium + (b.name || b.mac)));
-  $("clients").innerHTML = `<tr><th>Client</th><th>Node</th><th>Link</th><th>RSSI</th><th>PHY ↓/↑</th><th>IP</th></tr>` + cs.map(c => {
+  $("clients").innerHTML = `<tr><th>Client</th><th>Node</th><th>Link</th><th>RSSI</th><th>PHY ↓/↑</th><th title="Mb/s now">Traffic ↓/↑</th><th>IP</th></tr>` + cs.map(c => {
     const z = c.medium === "ethernet" ? "LAN" : (c.zone || zoneOf(c.rssi));
     return `<tr><td>${c.phone ? "◆ " : ""}${esc(c.name || "")} <span class="muted">${esc(c.mac.startsWith("phone:") ? "" : c.mac)}</span></td><td>${esc(c.node)}</td>
       <td>${c.medium === "ethernet" ? "Ethernet " + esc(c.port || "") : "Wi-Fi " + esc(c.band || "")}</td>
       <td>${c.medium === "ethernet" ? "-" : `<span class="chip" style="color:${COL[z]};border-color:${COL[z]}">${c.rssi ?? "?"} ${ZLABEL[z]}</span>`}</td>
-      <td>${c.phyDownMbps != null ? Math.round(c.phyDownMbps) : "-"} / ${c.phyUpMbps != null ? Math.round(c.phyUpMbps) : "-"}</td><td>${esc(c.ip || "")}</td></tr>`;
+      <td>${c.phyDownMbps != null ? Math.round(c.phyDownMbps) : "-"} / ${c.phyUpMbps != null ? Math.round(c.phyUpMbps) : "-"}</td><td>${traffic(c)}</td><td>${esc(c.ip || "")}</td></tr>`;
   }).join("");
   $("nodes").innerHTML = `<tr><th>Node</th><th>Uplink</th><th>Backhaul</th><th>Clients</th><th>↓/↑ Mb/s</th><th>CPU</th></tr>` + S.nodes.map(n => {
     const bh = n.backhaul || {};

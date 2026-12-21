@@ -124,6 +124,17 @@ survey dumps, other Wi-Fi tools, bridge, ARP and leases, mesh / steering process
 | Ethernet backhaul | the agent's MACs are learned in another node's bridge table on an Ethernet port. The nearest such node (no other candidate on that port) is the parent, which separates Daisy from Star |
 | Ethernet clients | non-node MACs learned on Ethernet ports (not Wi-Fi clients, not multicast, aged < 120 s), placed on the nearest node |
 
+### Traffic (Mb/s now)
+
+| Where | From |
+|---|---|
+| Wi-Fi client | the station's byte counters (`iw station dump`), where the driver gives them |
+| Ethernet client | its bridge port's byte counters (`/proc/net/dev`, e.g. `eth1.0`, or `eth1` when only the parent counts). A port with one client is that client's rate; a shared port shows the port total. Not available for clients of an agent without SSH |
+| Wi-Fi backhaul link | the gateway's station counters for the agent's backhaul STA; deeper links from the controller's `total-bytes-rx/tx` in `mesh_nwa_info.json` |
+| Node "↓ Mb/s" | its AP radios plus its Ethernet client ports (not the backhaul to other agents). An agent without SSH: its link minus its child agents' links |
+
+If a port shows 0 while a client streams, the switch or NAT offload is forwarding that traffic in hardware without passing the Linux counters.
+
 MACs of one unit are matched by adjacency (bytes 2–5 equal, last byte within 16, locally-administered bit ignored), the same way the app groups radios.
 The shape is **Star** (all agents on the ONT), **Daisy** (a chain) or **Hybrid**, with **E** (all Ethernet), **W** (all Wi-Fi) or **X** (mixed) backhaul,
 for example `S-W`, `D-E`, `H-X`, the IDs of the topology guide. A change of parent, backhaul medium or shape is a `TOPOLOGY_CHANGE` / `BACKHAUL_CHANGE` event.
