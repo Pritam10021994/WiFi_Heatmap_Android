@@ -751,7 +751,7 @@ def main():
         except ImportError:
             if not mc.find_plink():
                 sys.exit('paramiko is missing: run  pip install "paramiko<4"   (or install PuTTY for plink)')
-        cfg = json.loads(pathlib.Path(a.config).read_text())
+        cfg = mc.normalize_cfg(json.loads(pathlib.Path(a.config).read_text()))
     if a.find_agents:
         return find_agents(cfg)
     if a.test_login:

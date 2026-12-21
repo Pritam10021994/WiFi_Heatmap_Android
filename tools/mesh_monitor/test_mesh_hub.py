@@ -532,7 +532,8 @@ phy#0
         self.assertEqual(n["M2"]["backhaul"]["phyRateMbps"], 36.0)
         self.assertEqual(snap["topology"]["shape"], "Hybrid")
         self.assertIn(("aa:bb:cc:00:00:07", "M2", -61), [(c["mac"], c["node"], c["rssi"]) for c in snap["clients"]])
-        self.assertIn(("6a:5b:7f:46:76:6a", "ethernet"), [(c["mac"], c["medium"]) for c in snap["clients"]])
+        # 6a:5b:.. is an agent's own virtual interface (locally administered, port 0, rate 0), not an Ethernet client
+        self.assertNotIn("6a:5b:7f:46:76:6a", [c["mac"] for c in snap["clients"]])
         # event log: lines present at the first poll are history; later lines become events at poll time
         tr = nwamesh.UssaTracker()
         old = "USSA > Mon Dec 21 15:24:41 | NOTICE  | reported client=[92:bb:5c:a9:93:0a] assoc on vap=[wlan1-5]\n"
@@ -546,6 +547,48 @@ phy#0
             h.ussa.feed(old, 1)
             h.ussa_events(new, snap)
             self.assertEqual([(e["type"], e["node"]) for e in h.events], [("BACKHAUL_DROP", "M3"), ("CHANNEL_CHANGE", "ONT")])
+
+    def test_second_gateway_real_poll_2026_12_21(self):
+        """Lab poll 2026-12-21 22:20: controller says gateway -> .3 (Wi-Fi) -> .2 and .4 (Wi-Fi). lab.json: M1=.3, M2=.2, M3=.4,
+        and M3 had no "parent" key, which used to make it a second root ("WAN" uplink, no link drawn)."""
+        rid = lambda mac: int.from_bytes(bytes.fromhex(mac.replace(":", "")), "little")
+        gw, a3, a2, a4 = "90:f0:4c:43:a2:80", "78:bb:5c:a2:a8:50", "78:bb:5c:a7:90:e0", "78:bb:5c:a9:93:00"
+        link = lambda to, tx, rx, up: {"router-id": rid(to), "medium": "wifi-5", "state": "active", "to-gateway": up,
+                                       "data-rate-tx": tx, "data-rate-rx": rx}
+        eth = lambda m, rate=0, port=0: {m.replace(":", "-"): {"mac-address": m.replace(":", "-"), "phy-rate": rate, "port-number": port}}
+        ap = lambda mac, ip, nh, links, lan, g=False: {str(rid(mac)): {
+            "hostname": "AOT4221NK" if g else "AAP321NK", "ip-address": ip, "mac-address": mac.replace(":", "-"), "online": True,
+            "gateway": g, "next-hop": rid(nh) if nh else 0, "backhaul-quality": "good", "links": links,
+            "radios": [{"medium": "wifi-5", "ssids": [{"bssid": "x", "clients": []}]}], "ethernet-clients": lan}}
+        j = {"aps": [ap(a3, "192.168.1.3", gw, [link(gw, 36000, 288000, True), link(a2, 2401000, 2401000, False)],
+                        [eth("6a:5b:7f:46:76:6a"), eth("f2:5f:55:cf:4f:dc")]),
+                     ap(a2, "192.168.1.2", a3, [link(a3, 2401000, 2401000, True)], [eth("fe:f1:91:42:67:51"), eth("7a:16:5f:1c:3f:e4")]),
+                     ap(a4, "192.168.1.4", a3, [link(a3, 1729000, 1441000, True)], [eth("16:2d:aa:e2:ec:00"), eth("12:e8:78:9b:c0:d2")]),
+                     ap(gw, "192.168.1.1", None, [link(a3, 288000, 36000, False)], [eth("04:7c:16:f7:ca:28", 10, 1)], g=True)]}
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "driver": "iw", "radios": "auto", "parent": None},
+                {"id": "M1", "ip": "192.168.1.3", "parent": "auto", "ssh": False}, {"id": "M2", "ip": "192.168.1.2", "ssh": False},
+                {"id": "M3", "ip": "192.168.1.4", "ssh": False}]
+        sta = "Station 92:bb:5c:a2:a8:5a (on wlan1-5.sta2)\n\tsignal:  \t-18 [-25, -19] dBm\n\ttx bitrate:\t6.0 MBit/s\n\trx bitrate:\t6.0 MBit/s\n"
+        iwdev = ("phy#1\n\tInterface wlan1-5.sta2\n\t\taddr a6:f0:4c:43:a2:8a\n\t\ttype AP/VLAN\n\t\tchannel 64 (5320 MHz), width: 160 MHz\n"
+                 "\tInterface wlan1-0\n\t\taddr 92:f0:4c:43:a2:8a\n\t\ttype AP\n\t\tchannel 64 (5320 MHz), width: 160 MHz\n")
+        raw = {"ONT": {"iwdev": iwdev, "sta_wlan1-5.sta2": sta, "meshnwa": json.dumps(j, indent=4), "ifaddr": "br-lan 90:f0:4c:43:a2:80",
+                       "brmacs": ("port no\tmac addr\t\tis local?\tageing timer\n  2\t04:7c:16:f7:ca:28\tno\t\t   0.02\n"
+                                  " 11\t78:bb:5c:a2:a8:50\tno\t\t   0.20\n 11\t78:bb:5c:a7:90:e0\tno\t\t   0.39\n"
+                                  " 11\t78:bb:5c:a9:93:00\tno\t\t   0.71\n 11\t92:bb:5c:a2:a8:5a\tno\t\t   0.06\n"),
+                       "brports": "eth0.0 0x2\nwlan1-5.sta2.10 0xb\nwlan1-5.sta2.10 11\neth0.0 2",
+                       "arp": "IP address HW type Flags HW address Mask Device\n192.168.1.5 0x1 0x2 04:7c:16:f7:ca:28 * br-lan\n"}}
+        nodes = [mc.Node(c) for c in cfgs]
+        for x in nodes[1:]:
+            raw[x.cfg["id"]] = x.poll()
+        mc.BH_SEEN.clear()
+        snap = mc.build({}, nodes, raw)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual([n[k]["role"] for k in ("ONT", "M1", "M2", "M3")], ["controller", "agent", "agent", "agent"])
+        self.assertEqual({k: (n[k]["parent"], n[k]["backhaul"]["type"], n[k]["backhaul"].get("phyRateMbps")) for k in ("M1", "M2", "M3")},
+                         {"M1": ("ONT", "wifi", 36.0), "M2": ("M1", "wifi", 2401.0), "M3": ("M1", "wifi", 1729.0)})
+        self.assertEqual(n["M1"]["backhaul"]["rssi"], -18)
+        self.assertEqual([(c["mac"], c["node"], c["medium"]) for c in snap["clients"]], [("04:7c:16:f7:ca:28", "ONT", "ethernet")])
+        self.assertEqual(snap["topology"]["shape"], "Hybrid")
 
 
 if __name__ == "__main__":

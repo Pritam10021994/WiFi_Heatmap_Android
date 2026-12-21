@@ -554,6 +554,7 @@ class Node:
 
 
 def build(cfg, nodes, raw):
+    normalize_cfg({"nodes": [x.cfg for x in nodes]})
     now = time.time()
     snap = {"source": "mesh_collector", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "wanMbps": cfg.get("wanMbps", 1000), "ponLink": cfg.get("ponLink", ""), "nodes": [], "clients": []}
@@ -659,7 +660,23 @@ BH_SEEN = {}  # node id -> {bSTA mac: station fields} on that node's backhaul BS
 
 
 def is_root(n):
-    return bool(n.get("root")) or n.get("parent") in (None, "", "none")
+    """The gateway: "root": true, or "parent": null written out. A node without a "parent" key is an agent ("auto")."""
+    return bool(n.get("root")) or ("parent" in n and n["parent"] in (None, "", "none"))
+
+
+def normalize_cfg(cfg):
+    """Exactly one root: the first node marked as root, else the first node in lab.json. Everything else is an agent."""
+    nodes = cfg.get("nodes") or []
+    roots = [n for n in nodes if is_root(n)]
+    root = roots[0] if roots else (nodes[0] if nodes else None)
+    for n in nodes:
+        if n is root:
+            n["parent"] = None
+        elif is_root(n) or "parent" not in n:
+            if is_root(n):
+                print(f"lab.json: {n['id']} is also marked as the gateway; treating it as an agent (gateway = {root['id']})")
+            n["parent"], n["root"] = "auto", False
+    return cfg
 
 
 # ---------------------------------------------------------------- topology + wired clients
@@ -835,6 +852,8 @@ def resolve_topology(cfg, nodes, raw, snap):
         else:
             keep.append(c)
     snap["clients"] = keep
+    ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
+    # after the controller view, which knows every agent's MACs: only truly unknown 4-address stations become Agent-XXXX
     for nid, bl in list(BH_SEEN.items()):
         for mac in bl:
             if not mac_owner(mac, node_macs) and nid in outs:   # agent not in lab.json: draw it from its backhaul link
@@ -849,7 +868,6 @@ def resolve_topology(cfg, nodes, raw, snap):
                 bh_sta[owner] = {"mac": mac, "node": nid, "band": "5G", "rssi": st.get("signal"),
                                  "phyDownMbps": st.get("tx", {}).get("mbps"), "phyUpMbps": st.get("rx", {}).get("mbps"),
                                  "mcs": st.get("tx", {}).get("mcs"), "nss": st.get("tx", {}).get("nss"), "bw": st.get("tx", {}).get("bw")}
-    ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
     arp_ok = set()     # IPs the gateway has a complete ARP entry for: the node is alive even if its SSH is closed
     for line in (raw.get(root, {}).get("arp") or "").splitlines()[1:]:
         f = line.split()
@@ -1048,7 +1066,7 @@ def main():
         import paramiko  # noqa: F401
     except ImportError:
         sys.exit("paramiko is missing: run  pip install paramiko")
-    cfg = json.loads(pathlib.Path(a.config).read_text())
+    cfg = normalize_cfg(json.loads(pathlib.Path(a.config).read_text()))
     nodes = [Node(n) for n in cfg["nodes"]]
     outp = pathlib.Path(cfg.get("output", "snapshot.json"))
     print(f"Collecting from {len(nodes)} nodes every {cfg.get('interval', 5)} s -> {outp.resolve()}")

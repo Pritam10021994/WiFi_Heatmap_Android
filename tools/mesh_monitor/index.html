@@ -288,7 +288,7 @@ function tables() {
     const bh = n.backhaul || {};
     return `<tr><td><b>${esc(n.id)}</b> <span class="muted">${esc(n.ip)}</span>${n.online ? "" : ' <span style="color:#ef4444">down</span>'}</td>
       <td>${n.role === "controller" ? "WAN" : esc(n.parent || "?")}</td>
-      <td title="${esc(bh.detectedBy || "")}">${n.role === "controller" ? "-" : bh.type === "wifi" ? `Wi-Fi ${esc(bh.band || "")} ${bh.rssi ?? ""} dBm` : bh.type === "wired" ? "Ethernet" : "?"}</td>
+      <td title="${esc(bh.detectedBy || "")}">${n.role === "controller" ? "-" : bh.type === "wifi" ? `Wi-Fi ${esc(bh.band || "")}${bh.rssi != null ? " " + bh.rssi + " dBm" : ""}${bh.phyRateMbps ? " · " + Math.round(bh.phyRateMbps) + " Mb/s" : ""}` : bh.type === "wired" ? "Ethernet" : "?"}</td>
       <td>${S.clients.filter(c => c.node === n.id).length}</td><td>${f1(n.servedDownMbps)} / ${f1(n.servedUpMbps)}</td><td>${n.cpuPct ?? "-"}%</td></tr>`;
   }).join("");
 }

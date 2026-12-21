@@ -129,7 +129,9 @@ def _device(mac, a, parent, depth):
                                  "phyUpMbps": _mbps(c.get("data-rate-rx") or c.get("phy-rate-rx")),
                                  "downMbps": None, "upMbps": None, "btm": bool(c.get("btm") or c.get("bss-transition")),
                                  "connectedS": rtkmap._num(c.get("connected-time") or c.get("uptime-sec")), "raw": c})
-    lan = [m for m, _ in _client_list(a.get("ethernet-clients"))]
+    # the agents also list their own internal virtual interfaces (locally administered MAC, port 0, rate 0) as Ethernet clients
+    lan = [m for m, c in _client_list(a.get("ethernet-clients"))
+           if not (int(m[:2], 16) & 2 and not rtkmap._num(c.get("port-number")) and not rtkmap._num(c.get("phy-rate")))]
     bh = {}
     if parent is not None:
         nh = str(a.get("next-hop", ""))
