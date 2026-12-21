@@ -194,6 +194,22 @@ class ShellLogin(unittest.TestCase):
         mc.shell_login(ch, {"enter": "shell", "password": "secret", "timeout": 3})
         self.assertEqual(mc.shell_run(ch, "uname -a").strip(), "Linux ONT 4.4.198 #1 SMP mips GNU/Linux")
 
+    def test_ssh_false_and_refused_banner(self):
+        """Lab 2026-12-21: the second gateway's agents accept TCP 22 and close it at once (paramiko 'Error reading SSH protocol banner')."""
+        self.assertIn("ssh", mc.Node({"id": "M1", "ip": "x", "ssh": False}).poll()["error"])
+        import socket, threading
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(5)
+        self.addCleanup(srv.close)
+        def acc():
+            try:
+                while True:
+                    c, _ = srv.accept(); c.close()
+            except OSError:
+                pass
+        threading.Thread(target=acc, daemon=True).start()
+        n = mc.Node({"id": "M1", "ip": "127.0.0.1", "port": srv.getsockname()[1], "password": "x", "ssh": "plink", "plink": "/nonexistent"})
+        self.assertIn("error", n.poll())          # no plink here: still an error entry, never an exception
+
     def test_wrong_shell_password(self):
         with self.assertRaises(PermissionError):
             mc.shell_login(FakeCli(), {"enter": "sh", "password": "nope", "timeout": 3})

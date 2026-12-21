@@ -108,6 +108,10 @@ and **Channel change**. That log's clock is not the gateway's local time, so its
 `"rtkmap": false` because only the Zyxel has the Realtek EasyMesh controller files; agents behind another gateway are still found
 from their backhaul station on the gateway's radios and from the bridge tables, when their MACs are in lab.json.
 
+Agents that accept TCP port 22 but close it at once (paramiko: *Error reading SSH protocol banner*) are reported once on the console
+and on the map; put `"ssh": false` on them in lab.json to stop trying. They are still drawn from the gateway's mesh controller data,
+bridge table and ARP table.
+
 To see what a new device offers, run `python mesh_hub.py --discover ONT`. It runs read-only commands (interfaces, `iw` station and
 survey dumps, other Wi-Fi tools, bridge, ARP and leases, mesh / steering processes and files, `ubus list`) and saves
 `discover_ONT.txt` with the passwords masked. Send that file to have the device's controller or driver added.

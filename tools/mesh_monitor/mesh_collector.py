@@ -29,6 +29,13 @@ Setup:
 import rtkmap
 import nwamesh
 import argparse, json, os, queue, re, shutil, socket, struct, subprocess, sys, threading, time, pathlib, datetime
+import logging
+
+# paramiko prints a full traceback from its own thread for every failed handshake (an agent that closes port 22, for one);
+# the hub already reports each node's error on the map and in --test-login, so keep the console readable
+logging.getLogger("paramiko").addHandler(logging.NullHandler())
+logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+logging.getLogger("paramiko").propagate = False
 
 EXAMPLE = {
     "interval": 5,
@@ -524,6 +531,8 @@ class Node:
                 raise
 
     def poll(self):
+        if self.cfg.get("ssh") is False:     # lab.json "ssh": false: never log in, draw the node from the gateway's data
+            return {"error": "no SSH (\"ssh\": false in lab.json); shown from the gateway's data"}
         # a node that can't be reached is retried every 60 s, not every poll, so it doesn't slow the others down
         if getattr(self, "fail_until", 0) > time.time():
             return {"error": self.last_error + " (retry in %d s)" % (self.fail_until - time.time())}
@@ -532,8 +541,15 @@ class Node:
             self.fail_until = 0
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
+            if re.search(r"protocol banner|Connection reset|closed by remote|EOF", str(e) + type(e).__name__, re.I):
+                self.last_error = ("SSH refused: port 22 answers but the server closes the connection at once "
+                                   "(SSH not allowed on this unit / from this PC). Set \"ssh\": false for it in lab.json")
             self.fail_until = time.time() + self.cfg.get("retrySec", 60)
+            if not getattr(self, "warned", False):
+                self.warned = True
+                print(f"{self.cfg['id']} ({self.cfg.get('ip')}): {self.last_error}")
             return {"error": self.last_error}
+        self.warned = False
         return sections(text)
 
 
