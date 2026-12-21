@@ -90,6 +90,13 @@ The CLI-to-shell step is set per node. Two lab gateways so far:
  "driver": "iw", "radios": "auto", "rtkmap": false, "leases": true}
 ```
 
+What the hub reads on the second gateway (checked with its `--discover` output, 2026-12-21: OpenWrt 21.02, `iw` 5.19):
+2.4 GHz `wlan0-0`, 5 GHz `wlan1-0` plus hidden backhaul BSSs `wlan1-4` / `wlan1-5`. An agent on Wi-Fi backhaul appears as a
+4-address station on an `AP/VLAN` interface (`wlan1-5.sta2`); the hub treats every station on an `AP/VLAN` interface as a mesh agent,
+never as a client, and draws it as `Agent-XXXX` when its MAC is not in lab.json. The gateway's virtual MACs
+(`92:` / `a2:` / `a6:f0:4c:43:a2:8x` next to `90:f0:4c:43:a2:80`) are matched to their unit even though the first byte differs.
+An agent whose SSH is closed but that has a complete ARP entry on the gateway, or a backhaul link, is shown as online.
+
 `"rtkmap": false` because only the Zyxel has the Realtek EasyMesh controller files; agents behind another gateway are still found
 from their backhaul station on the gateway's radios and from the bridge tables, when their MACs are in lab.json.
 

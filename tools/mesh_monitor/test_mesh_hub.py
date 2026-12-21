@@ -421,6 +421,58 @@ phy#0
         self.assertEqual(sorted((c["mac"][-2:], c["band"], c["rssi"]) for c in snap["clients"]),
                          [("01", "5G", -48), ("02", "5G", -70), ("03", "2.4G", -60)])
 
+    def test_second_gateway_4addr_backhaul_and_vap_macs(self):
+        """discover_ONT.txt 2026-12-21 (OpenWrt 21.02, airoha): agent backhaul STA sits on AP/VLAN wlan1-5.sta2 (4addr),
+        VAP MACs 92:/a2:/a6:f0:4c:43:a2:8x belong to br-lan 90:f0:4c:43:a2:80, agents answer ARP but not SSH."""
+        iwdev = """phy#1
+\tInterface wlan1-5.sta2
+\t\taddr a6:f0:4c:43:a2:8a
+\t\ttype AP/VLAN
+\t\tchannel 64 (5320 MHz), width: 160 MHz, center1: 5250 MHz
+\tInterface wlan1-5
+\t\taddr a6:f0:4c:43:a2:8a
+\t\tssid hidden
+\t\ttype AP
+\t\tchannel 64 (5320 MHz), width: 160 MHz, center1: 5250 MHz
+\tInterface wlan1-0
+\t\taddr 92:f0:4c:43:a2:8a
+\t\tssid Lab
+\t\ttype AP
+\t\tchannel 64 (5320 MHz), width: 160 MHz, center1: 5250 MHz
+phy#0
+\tInterface wlan0-0
+\t\taddr 92:f0:4c:43:a2:89
+\t\tssid Lab
+\t\ttype AP
+\t\tchannel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz
+"""
+        sta = ("Station 92:bb:5c:a2:a8:5a (on wlan1-5.sta2)\n\tinactive time:\t930 ms\n\trx bytes:\t111724325\n\ttx bytes:\t20772347\n"
+               "\tsignal:  \t-19 [-26, -20] dBm\n\ttx bitrate:\t36.0 MBit/s 80MHz HE-MCS 0 HE-NSS 1 HE-GI 0 HE-DCM 0\n\trx bitrate:\t6.0 MBit/s\n")
+        arp = ("IP address       HW type     Flags       HW address            Mask     Device\n"
+               "192.168.1.3      0x1         0x2         78:bb:5c:a2:a8:50     *        br-lan\n"
+               "192.168.1.2      0x1         0x2         78:bb:5c:a7:90:e0     *        br-lan\n"
+               "192.168.1.4      0x1         0x0         78:bb:5c:a9:93:00     *        br-lan\n")
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "driver": "iw", "radios": "auto", "parent": None},
+                {"id": "M1", "ip": "192.168.1.2", "parent": "auto"}, {"id": "M2", "ip": "192.168.1.3", "parent": "auto"},
+                {"id": "M3", "ip": "192.168.1.4", "parent": "auto"}]
+        raw = {"ONT": {"iwdev": iwdev, "sta_wlan1-5.sta2": sta, "arp": arp,
+                       "ifaddr": "br-lan 90:f0:4c:43:a2:80\nwlan1-0 92:f0:4c:43:a2:8a\nwlan1-5 a6:f0:4c:43:a2:8a"}}
+        for c in cfgs[1:]:
+            raw[c["id"]] = {"error": "TimeoutError: timed out"}
+        mc.BH_SEEN.clear()
+        snap = mc.build({}, [mc.Node(c) for c in cfgs], raw)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual(snap["clients"], [])
+        self.assertEqual([(r["band"], r["ifname"], r["clients"]) for r in n["ONT"]["radios"]], [("2.4G", "wlan0-0", 0), ("5G", "wlan1-0", 0)])
+        self.assertEqual((n["M2"]["online"], n["M2"]["parent"], n["M2"]["backhaul"]["type"], n["M2"]["backhaul"]["rssi"]), (True, "ONT", "wifi", -19))
+        self.assertTrue(n["M1"]["online"])            # complete ARP entry
+        self.assertFalse(n["M3"]["online"])           # incomplete ARP entry, no SSH
+        self.assertEqual(mc.mac_owner("a2:f0:4c:43:a2:8a", {"ONT": {"90:f0:4c:43:a2:80"}}), "ONT")
+        # an unknown 4-address station (agent not in lab.json) is drawn as an agent, not a client
+        mc.BH_SEEN.clear()
+        snap = mc.build({}, [mc.Node(cfgs[0])], {"ONT": raw["ONT"]})
+        self.assertEqual([(o["id"], o["parent"]) for o in snap["nodes"]], [("ONT", None), ("Agent-A85A", "ONT")])
+
 
 if __name__ == "__main__":
     unittest.main()

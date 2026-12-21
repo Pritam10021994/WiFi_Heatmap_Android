@@ -650,7 +650,18 @@ DISCOVER = [
     ("mesh files", "ls /tmp /tmp/log /var/log /var/run 2>/dev/null; find /tmp /var /etc /configs -maxdepth 4 "
                    "\\( -iname '*mesh*' -o -iname '*1905*' -o -iname '*map*' -o -iname '*topolog*' -o -iname '*steer*' \\) 2>/dev/null | head -n 80"),
     ("ubus", "ubus list 2>/dev/null | head -n 100"),
+    ("mesh / steering file contents", "for f in $(find /tmp /var /etc /configs -maxdepth 4 -type f \\( -iname '*mesh*' -o -iname '*1905*' "
+     "-o -iname 'map_*' -o -iname '*topo*' -o -iname '*steer*' -o -iname '*BH*' \\) -size -300k 2>/dev/null | grep -v -E '\\.(odl|pcd|so|ko)$' | head -n 30) "
+     "/tmp/connected_cache.txt /tmp/lanside_cache.txt /tmp/wifi_cache.txt /tmp/udhcpd_client_info /tmp/radio_access.json; "
+     "do [ -f $f ] && { echo \"== $f\"; head -c 6000 $f; echo; }; done"),
+    ("mesh / steering logs (last lines)", "for f in /tmp/nwa_events.log /tmp/ai_controller.log /tmp/ai-agent.log /tmp/ussawifievent.log "
+     "/tmp/localrrm_controller_startup.log /tmp/log/meshlog /tmp/meshlog; do [ -f $f ] && { echo \"== $f\"; tail -n 120 $f; }; done"),
+    ("mesh ubus methods (list only)", "for o in $(ubus list 2>/dev/null | grep -i -E 'map|mesh|lanhost|wireless|iwinfo|hostapd\\.'); do ubus -v list $o; done"),
+    ("bridge macs", "brctl showmacs br-lan 2>/dev/null | head -n 60; brctl showmacs br0 2>/dev/null | head -n 60; "
+     "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"),
 ]
+# keys whose values are masked in discover_<id>.txt (Wi-Fi / backhaul credentials can sit in mesh files)
+SECRET_RX = re.compile(r'(?i)("?[\w.-]*(?:psk|passphrase|passwd|password|secret|key|credential)[\w.-]*"?\s*[:=]\s*"?)([^",\s}]+)')
 
 
 def discover(cfg, which):
@@ -675,6 +686,7 @@ def discover(cfg, which):
     pw = [str(n.get("password") or ""), str((n.get("shell") or {}).get("password") or "")]
     for p in filter(None, pw):
         text = text.replace(p, "****")
+    text = SECRET_RX.sub(lambda m: m.group(1) + "****", text)
     path.write_text(text, encoding="utf-8")
     print(f"Saved {path.resolve()} - send this file to add the device to the hub.")
     return 0

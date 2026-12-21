@@ -247,7 +247,7 @@ def iw_aps(n, dev):
     if isinstance(r, dict) and r:
         return list(r.items())
     return sorted(((band_of(d.get("freq")), ifc) for ifc, d in dev.items()
-                   if d.get("type", "AP") == "AP" and band_of(d.get("freq"))), key=lambda x: (x[0], len(x[1]), x[1]))
+                   if d.get("type", "AP") in ("AP", "AP/VLAN") and band_of(d.get("freq"))), key=lambda x: (x[0], len(x[1]), x[1]))
 
 
 # 2x2 HE PHY by channel width, for the app's capacity estimate
@@ -684,7 +684,8 @@ def _oct(m):
 
 
 def mac_owner(mac, node_macs):
-    """Node that owns this MAC: exact, else the same unit by MAC adjacency (bytes 2-5 equal, last byte within 16)."""
+    """Node that owns this MAC: exact, else the same unit by MAC adjacency (bytes 2-5 equal, last byte within 16,
+    first byte equal or locally administered)."""
     mac = (mac or "").lower()
     if not MAC.match(mac):
         return None
@@ -695,7 +696,8 @@ def mac_owner(mac, node_macs):
     for nid, ms in node_macs.items():
         for m in ms:
             q = _oct(m)
-            if o[1:5] == q[1:5] and (o[0] | 2) == (q[0] | 2) and abs(o[5] - q[5]) <= 16 and abs(o[5] - q[5]) < best[1]:
+            same_first = (o[0] | 2) == (q[0] | 2) or (o[0] & 2) or (q[0] & 2)   # 92:f0:.. / a6:f0:.. are VAPs of 90:f0:..
+            if o[1:5] == q[1:5] and same_first and abs(o[5] - q[5]) <= 16 and abs(o[5] - q[5]) < best[1]:
                 best = (nid, abs(o[5] - q[5]))
     return best[0]
 
@@ -808,6 +810,13 @@ def resolve_topology(cfg, nodes, raw, snap):
         else:
             keep.append(c)
     snap["clients"] = keep
+    for nid, bl in list(BH_SEEN.items()):
+        for mac in bl:
+            if not mac_owner(mac, node_macs) and nid in outs:   # agent not in lab.json: draw it from its backhaul link
+                aid = "Agent-" + mac[-5:].replace(":", "").upper()
+                outs[aid] = {"id": aid, "ip": "", "role": "agent", "parent": None, "online": True, "radios": [], "viaGateway": True,
+                             "macs": [mac], "driver": "seen"}
+                snap["nodes"].append(outs[aid]); node_macs[aid] = {mac}
     for nid, bl in BH_SEEN.items():
         for mac, st in bl.items():
             owner = mac_owner(mac, node_macs)
@@ -816,6 +825,14 @@ def resolve_topology(cfg, nodes, raw, snap):
                                  "phyDownMbps": st.get("tx", {}).get("mbps"), "phyUpMbps": st.get("rx", {}).get("mbps"),
                                  "mcs": st.get("tx", {}).get("mcs"), "nss": st.get("tx", {}).get("nss"), "bw": st.get("tx", {}).get("bw")}
     ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
+    arp_ok = set()     # IPs the gateway has a complete ARP entry for: the node is alive even if its SSH is closed
+    for line in (raw.get(root, {}).get("arp") or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[2] == "0x2":
+            arp_ok.add(f[0])
+    for nid, o in outs.items():
+        if nid != root and not o.get("online") and (nid in bh_sta or cfgs.get(nid, {}).get("ip") in arp_ok):
+            o.update(online=True, viaGateway=True, error=None)
     # per node: port -> nodes learned there; uplink port = where the root is learned
     portsets, uplink = {}, {}
     for nid, fdb in fdbs.items():
@@ -840,8 +857,8 @@ def resolve_topology(cfg, nodes, raw, snap):
         if o.get("viaController"):
             o["backhaul"] = dict(ctl.get(nid, (None, {}))[1] or {"type": "unknown"}, detectedBy="EasyMesh controller topology")
             continue
-        want = cfgs[nid].get("backhaul", "auto")
-        conf_parent = cfgs[nid].get("parent", "auto")
+        want = cfgs.get(nid, {}).get("backhaul", "auto")
+        conf_parent = cfgs.get(nid, {}).get("parent", "auto")
         bh = o.get("backhaul") or {"type": "unknown"}
         parent, how = None, ""
         if want != "wired":
@@ -908,6 +925,7 @@ BSS_MAP = {}  # bssid -> (node id, band), for the controller's meshlog
 
 
 def build_iw(n, node, s, snap, out, ipmap, names, dt):
+    BH_SEEN[n["id"]] = {}
     dev = parse_iw_dev(s.get("iwdev", ""))
     aps = iw_aps(n, dev)
     bands = {ifc: band for band, ifc in aps}
@@ -926,6 +944,9 @@ def build_iw(n, node, s, snap, out, ipmap, names, dt):
                 util = 100 * sv["busy"] / sv["active"]
             node.prev_survey[ifc] = sv
         stas = parse_iw_stations(s.get("sta_" + ifc, ""))
+        if dev.get(ifc, {}).get("type") == "AP/VLAN":      # 4-address link = an agent's backhaul STA, not a client
+            BH_SEEN.setdefault(n["id"], {}).update(stas)
+            continue
         same = next((r for r in out["radios"] if r["band"] == band), None)
         if same:                           # another SSID (guest, backhaul) on a radio already listed: count its clients there
             same["clients"] += len(stas)
@@ -955,7 +976,6 @@ def build_iw(n, node, s, snap, out, ipmap, names, dt):
                 "retryPct": round(100 * st["tx retries"] / pk, 1) if pk and "tx retries" in st else None,
                 "txFailed": st.get("tx failed"), "txPackets": pk or None,
                 "connectedS": st.get("connected"), "inactiveMs": st.get("inactive time")})
-    BH_SEEN[n["id"]] = {}
     for ifc in n.get("backhaulBss", []):
         for mac, st in parse_iw_stations(s.get("sta_" + ifc, "")).items():
             BH_SEEN[n["id"]][mac] = st
