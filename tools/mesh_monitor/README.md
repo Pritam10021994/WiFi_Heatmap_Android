@@ -71,6 +71,32 @@ The MAC that the ONT's ARP / DHCP table holds for an agent's lab.json IP (its ho
 The controller gives agents no IP (`"UNKNOWN"`), so tell the hub which agent is which by MAC: `"mac": "30:bd:13:69:1b:98"` on M1 in lab.json.
 `--find-agents` prints each agent's MAC, model and serial number (the serial is on the AP's label).
 
+## Adding another gateway or AP (other vendors)
+
+Any node whose Wi-Fi driver answers `iw` (mac80211 / nl80211) works with `"driver": "iw"` and `"radios": "auto"`:
+the hub then reads every interface `iw dev` lists as `type AP`, works out 2.4 / 5 / 6 GHz from the channel, and merges
+extra SSIDs (guest, backhaul) of one radio into that radio. No interface names are needed.
+
+The CLI-to-shell step is set per node. Two lab gateways so far:
+
+| Gateway | After SSH login (`admin`) | `"shell"` in lab.json |
+|---|---|---|
+| Zyxel (prompt `>`) | `sh`, then `Password:` | `{"enter": "sh", "password": "<L2 password>"}` |
+| Quagga CLI (prompt `AONT#`) | `shell`, then `Password2:` | `{"enter": "shell", "password": "<shell password>"}` |
+
+```json
+{"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "<admin password>",
+ "shell": {"enter": "shell", "password": "<shell password>"},
+ "driver": "iw", "radios": "auto", "rtkmap": false, "leases": true}
+```
+
+`"rtkmap": false` because only the Zyxel has the Realtek EasyMesh controller files; agents behind another gateway are still found
+from their backhaul station on the gateway's radios and from the bridge tables, when their MACs are in lab.json.
+
+To see what a new device offers, run `python mesh_hub.py --discover ONT`. It runs read-only commands (interfaces, `iw` station and
+survey dumps, other Wi-Fi tools, bridge, ARP and leases, mesh / steering processes and files, `ubus list`) and saves
+`discover_ONT.txt` with the passwords masked. Send that file to have the device's controller or driver added.
+
 ## How the topology is detected
 
 | Link | Evidence |

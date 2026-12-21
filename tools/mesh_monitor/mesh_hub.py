@@ -634,6 +634,52 @@ def test_login(cfg, which):
     return 0 if ok else 1
 
 
+# read-only commands that show what a new gateway / AP offers, so it can be added to the hub (--discover)
+DISCOVER = [
+    ("system", "id; uname -a; cat /etc/os-release /etc/openwrt_release 2>/dev/null | head -n 12; cat /proc/uptime; busybox 2>&1 | head -n 1"),
+    ("iw dev", "iw dev"),
+    ("station + survey per interface", "for i in $(iw dev | sed -n 's/^[[:space:]]*Interface //p'); do echo \"== $i\"; "
+                                       "iw dev $i info; iw dev $i station dump | head -n 80; iw dev $i survey dump | head -n 40; done"),
+    ("other Wi-Fi tools", "for t in iwpriv wl hostapd_cli wpa_cli iwconfig mapd_cli ubus 1905_cli; do command -v $t; done"),
+    ("hostapd sockets", "ls /var/run/hostapd* /tmp/run/hostapd* 2>/dev/null"),
+    ("interfaces", "ls /sys/class/net; for i in /sys/class/net/*; do echo ${i##*/} $(cat $i/address 2>/dev/null); done"),
+    ("bridge", "brctl show 2>/dev/null; bridge link 2>/dev/null | head -n 30; bridge fdb show 2>/dev/null | head -n 60"),
+    ("arp + leases", "cat /proc/net/arp; ls -l /tmp/*.leases /var/*.leases /tmp/dhcp* /var/lib/misc 2>/dev/null"),
+    ("mesh / steering processes", "ps w 2>/dev/null | grep -i -E 'mesh|map|1905|wfa|steer|son|hostapd|wifi|wlan' | grep -v grep || "
+                                  "ps | grep -i -E 'mesh|map|1905|wfa|steer|son|hostapd|wifi|wlan' | grep -v grep"),
+    ("mesh files", "ls /tmp /tmp/log /var/log /var/run 2>/dev/null; find /tmp /var /etc /configs -maxdepth 4 "
+                   "\\( -iname '*mesh*' -o -iname '*1905*' -o -iname '*map*' -o -iname '*topolog*' -o -iname '*steer*' \\) 2>/dev/null | head -n 80"),
+    ("ubus", "ubus list 2>/dev/null | head -n 100"),
+]
+
+
+def discover(cfg, which):
+    n = next((x for x in cfg["nodes"] if x["id"] == which), None)
+    if not n:
+        print(f"No node '{which}' in lab.json; ids: {', '.join(x['id'] for x in cfg['nodes'])}"); return 1
+    node, path = mc.Node(n), pathlib.Path(f"discover_{which}.txt")
+    out = [f"### {which} {n['ip']}  {time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    try:
+        for title, cmd in DISCOVER:
+            print("...", title)
+            try:
+                out += [f"\n===== {title}\n$ {cmd}", node.run(cmd, timeout=40).strip()]
+            except Exception as e:
+                out += [f"\n===== {title}: FAILED {type(e).__name__}: {e}"]
+                if title == "system":       # could not log in at all: --test-login shows why
+                    print(f"Login failed: {type(e).__name__}: {e}. Run  python mesh_hub.py --test-login {which}")
+                    break
+    finally:
+        node.close()
+    text = "\n".join(out) + "\n"
+    pw = [str(n.get("password") or ""), str((n.get("shell") or {}).get("password") or "")]
+    for p in filter(None, pw):
+        text = text.replace(p, "****")
+    path.write_text(text, encoding="utf-8")
+    print(f"Saved {path.resolve()} - send this file to add the device to the hub.")
+    return 0
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):  # Windows consoles (cp1252) cannot print → or emoji
         try:
@@ -648,6 +694,8 @@ def main():
     ap.add_argument("--logs", default="mesh_logs", help="folder for sessions, events and logs")
     ap.add_argument("--test-login", nargs="?", const="all", metavar="NODE_ID",
                     help="log in to each node (or one), show the login steps and a few read-only commands, then exit")
+    ap.add_argument("--discover", metavar="NODE_ID",
+                    help="run read-only checks on one node (interfaces, stations, mesh processes and files) and save discover_<ID>.txt")
     ap.add_argument("--find-agents", action="store_true", help="list the LAN hosts the ONT knows and which of them answer SSH, then exit")
     a = ap.parse_args()
     if a.init:
@@ -673,6 +721,8 @@ def main():
         return find_agents(cfg)
     if a.test_login:
         return test_login(cfg, a.test_login)
+    if a.discover:
+        return discover(cfg, a.discover)
     rtkmap.SCALE["mode"] = cfg.get("controllerRssi", "offset110")
     hub = Hub(cfg, a.logs, demo=a.demo)
     Handler.hub = hub

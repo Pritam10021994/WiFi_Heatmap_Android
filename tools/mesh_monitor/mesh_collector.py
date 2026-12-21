@@ -229,7 +229,25 @@ def parse_iw_dev(text):
             m = re.match(r"txpower ([\d.]+)", t)
             if m:
                 cur["txpower"] = float(m.group(1))
+            m = re.match(r"type (\S+)", t)
+            if m:
+                cur["type"] = m.group(1)
     return out
+
+
+def band_of(freq):
+    return None if not freq else "2.4G" if freq < 3000 else "5G" if freq < 5935 else "6G"
+
+
+def iw_aps(n, dev):
+    """[(band, ifname)] of the node's Wi-Fi AP interfaces: the lab.json "radios" names, or, with "radios": "auto"
+    (or none given), every interface that 'iw dev' lists as type AP on a channel, so any mac80211 gateway or AP works
+    without knowing its interface names."""
+    r = n.get("radios")
+    if isinstance(r, dict) and r:
+        return list(r.items())
+    return sorted(((band_of(d.get("freq")), ifc) for ifc, d in dev.items()
+                   if d.get("type", "AP") == "AP" and band_of(d.get("freq"))), key=lambda x: (x[0], len(x[1]), x[1]))
 
 
 # 2x2 HE PHY by channel width, for the app's capacity estimate
@@ -240,9 +258,14 @@ PHY_2X2 = {20: 287, 40: 574, 80: 1201, 160: 2402, 320: 4804}
 def node_cmd(n):
     if n.get("driver") == "iw":
         parts = ["echo '===MM iwdev'", "iw dev"]
-        for ifc in list(n.get("radios", {}).values()) + list(n.get("backhaulBss", [])):
-            parts += [f"echo '===MM sta_{ifc}'", f"iw dev {ifc} station dump",
-                      f"echo '===MM survey_{ifc}'", f"iw dev {ifc} survey dump"]
+        r = n.get("radios")
+        if isinstance(r, dict) and r:
+            for ifc in list(r.values()) + list(n.get("backhaulBss", [])):
+                parts += [f"echo '===MM sta_{ifc}'", f"iw dev {ifc} station dump",
+                          f"echo '===MM survey_{ifc}'", f"iw dev {ifc} survey dump"]
+        else:   # "radios": "auto": every interface iw knows
+            parts += ["for i in $(iw dev | sed -n 's/^[[:space:]]*Interface //p'); do echo \"===MM sta_$i\"; iw dev $i station dump;"
+                      " echo \"===MM survey_$i\"; iw dev $i survey dump; done"]
         return "; ".join(parts + common_cmds(n))
     radios = list(n.get("radios", {}).values()) + list(n.get("apcli", []))
     parts = []
@@ -566,9 +589,10 @@ def build(cfg, nodes, raw):
             out["uptimeS"] = int(float(s["uptime"].split()[0]))
         # throughput per Wi-Fi interface from byte counters
         down = up = 0.0
+        aps = {ifc for _, ifc in iw_aps(n, parse_iw_dev(s.get("iwdev", "")))} if n.get("driver") == "iw" else set()
         if dt and node.prev_net:
             for ifc, (rx, tx) in net.items():
-                fh = (ifc in n.get("radios", {}).values()) if n.get("driver") == "iw" else re.match(r"^ra[ix]?\d+$|^rax\d+$", ifc)
+                fh = (ifc in aps) if n.get("driver") == "iw" else re.match(r"^ra[ix]?\d+$|^rax\d+$", ifc)
                 if fh and ifc in node.prev_net:
                     prx, ptx = node.prev_net[ifc]
                     down += max(0, tx - ptx) * 8 / dt / 1e6
@@ -885,11 +909,12 @@ BSS_MAP = {}  # bssid -> (node id, band), for the controller's meshlog
 
 def build_iw(n, node, s, snap, out, ipmap, names, dt):
     dev = parse_iw_dev(s.get("iwdev", ""))
-    bands = {ifc: band for band, ifc in n.get("radios", {}).items()}
+    aps = iw_aps(n, dev)
+    bands = {ifc: band for band, ifc in aps}
     for ifc, d in dev.items():
         if d.get("addr"):
-            BSS_MAP[d["addr"]] = (n["id"], bands.get(ifc) or ("backhaul" if ifc in n.get("backhaulBss", []) else ""))
-    for band, ifc in n.get("radios", {}).items():
+            BSS_MAP[d["addr"]] = (n["id"], bands.get(ifc) or band_of(d.get("freq")) or ("backhaul" if ifc in n.get("backhaulBss", []) else ""))
+    for band, ifc in aps:
         d = dev.get(ifc, {})
         sv = parse_iw_survey(s.get("survey_" + ifc, ""), d.get("freq"))
         util = None
@@ -901,10 +926,14 @@ def build_iw(n, node, s, snap, out, ipmap, names, dt):
                 util = 100 * sv["busy"] / sv["active"]
             node.prev_survey[ifc] = sv
         stas = parse_iw_stations(s.get("sta_" + ifc, ""))
-        out["radios"].append({"band": band, "ifname": ifc, "ssid": d.get("ssid"), "channel": d.get("channel"),
-                              "bw": d.get("width"), "txPowerDbm": d.get("txpower"), "noise": sv.get("noise"),
-                              "utilPct": round(util) if util is not None else None, "clients": len(stas)})
-        if d.get("width"):
+        same = next((r for r in out["radios"] if r["band"] == band), None)
+        if same:                           # another SSID (guest, backhaul) on a radio already listed: count its clients there
+            same["clients"] += len(stas)
+        else:
+            out["radios"].append({"band": band, "ifname": ifc, "ssid": d.get("ssid"), "channel": d.get("channel"),
+                                  "bw": d.get("width"), "txPowerDbm": d.get("txpower"), "noise": sv.get("noise"),
+                                  "utilPct": round(util) if util is not None else None, "clients": len(stas)})
+        if d.get("width") and not same:
             key = "fronthaulPhyMbps" if band == "5G" else "fronthaul24PhyMbps"
             out[key] = n.get(key) or PHY_2X2.get(d["width"], 1201)
         for mac, st in stas.items():

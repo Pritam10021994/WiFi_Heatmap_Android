@@ -146,8 +146,9 @@ class Events(unittest.TestCase):
 
 class FakeCli:
     """Interactive channel of an ONT: SSH login lands in a vendor CLI, 'sh' asks for the shell password, then ash."""
-    def __init__(self, shell_pw="secret"):
-        self.out, self.state, self.pw, self.echo = ["Welcome to the ONT\r\nAirtel> "], "cli", shell_pw, True
+    def __init__(self, shell_pw="secret", cli="Airtel> ", enter="sh", pw_prompt="Password: ", shell_prompt="\x1b[1m# \x1b[0m"):
+        self.out, self.state, self.pw, self.echo = ["Welcome to the ONT\r\n" + cli], "cli", shell_pw, True
+        self.cli, self.enter, self.pw_prompt, self.shell_prompt = cli, enter, pw_prompt, shell_prompt
 
     def recv_ready(self):
         return bool(self.out)
@@ -158,15 +159,15 @@ class FakeCli:
     def send(self, data):
         line = data.rstrip("\r\n")
         if self.state == "cli":
-            if line == "sh":
-                self.state = "pw"; self.out.append("sh\r\nPassword: ")
+            if line == self.enter:
+                self.state = "pw"; self.out.append(line + "\r\n" + self.pw_prompt)
             else:
-                self.out.append(line + "\r\nAirtel> ")
+                self.out.append(line + "\r\n" + self.cli)
         elif self.state == "pw":
             if line == self.pw:
-                self.state = "sh"; self.out.append("\r\n\r\nBusyBox v1.31 built-in shell (ash)\r\n\x1b[1m# \x1b[0m")
+                self.state = "sh"; self.out.append("\r\n\r\nBusyBox v1.31 built-in shell (ash)\r\n" + self.shell_prompt)
             else:
-                self.out.append("\r\nIncorrect password\r\nAirtel> "); self.state = "cli"
+                self.out.append("\r\nIncorrect password\r\n" + self.cli); self.state = "cli"
         else:
             if line.startswith("stty -echo"):
                 self.echo = False; self.out.append("MESHMON# ")
@@ -184,6 +185,13 @@ class ShellLogin(unittest.TestCase):
         self.assertNotIn("secret", log)
         self.assertEqual(mc.shell_run(ch, "uname -a").strip(), "Linux ONT 4.4.198 #1 SMP mips GNU/Linux")
         self.assertEqual(mc.shell_run(ch, "cat /proc/uptime").strip(), "out of cat /proc/uptime")
+
+    def test_quagga_cli_shell_password2(self):
+        """Second lab gateway 2026-12-21: 'AONT#' Quagga CLI, 'shell', 'Password2:', root@AONT:...# prompt."""
+        ch = FakeCli(cli="\r\nHello, this is Quagga (version 1.2.4).\r\n\r\nAONT# ", enter="shell", pw_prompt="Password2: ",
+                     shell_prompt="\r\nroot@AONT:/configs/overlay/home/admin# ")
+        mc.shell_login(ch, {"enter": "shell", "password": "secret", "timeout": 3})
+        self.assertEqual(mc.shell_run(ch, "uname -a").strip(), "Linux ONT 4.4.198 #1 SMP mips GNU/Linux")
 
     def test_wrong_shell_password(self):
         with self.assertRaises(PermissionError):
@@ -376,6 +384,42 @@ class Controller(unittest.TestCase):
         n = {o["id"]: o for o in snap["nodes"]}
         self.assertIn("32:15:77:72:4b:13", n["M1"]["macs"])
         self.assertEqual([c["mac"] for c in snap["clients"]], ["72:9f:08:59:74:ed"])
+
+    def test_iw_auto_interfaces_on_another_gateway(self):
+        """Second gateway (Quagga CLI, 'shell' + Password2:, iw 5.19, interface names unknown): radios found from 'iw dev'."""
+        iwdev = """phy#1
+\tInterface wl1.1
+\t\tifindex 12
+\t\taddr 3c:9e:ab:00:00:12
+\t\tssid Guest
+\t\ttype AP
+\t\tchannel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz
+\tInterface wl1
+\t\taddr 3c:9e:ab:00:00:11
+\t\tssid Lab
+\t\ttype AP
+\t\tchannel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz
+\t\ttxpower 23.00 dBm
+phy#0
+\tInterface wl0
+\t\taddr 3c:9e:ab:00:00:01
+\t\tssid Lab
+\t\ttype AP
+\t\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+\tInterface wl0-sta
+\t\taddr 3c:9e:ab:00:00:02
+\t\ttype managed
+"""
+        sta = lambda m, sig: f"Station {m} (on x)\n\tinactive time:\t10 ms\n\tsignal:  \t{sig} [{sig}, {sig}] dBm\n\ttx bitrate:\t1201.0 MBit/s\n"
+        n = {"id": "GW", "ip": "192.168.1.1", "parent": None, "driver": "iw", "radios": "auto"}
+        self.assertIn("Interface //p", mc.node_cmd(n))
+        raw = {"GW": {"iwdev": iwdev, "sta_wl1": sta("aa:bb:cc:00:00:01", -48), "sta_wl1.1": sta("aa:bb:cc:00:00:02", -70),
+                      "sta_wl0": sta("aa:bb:cc:00:00:03", -60), "sta_wl0-sta": sta("11:22:33:44:55:66", -40)}}
+        snap = mc.build({}, [mc.Node(n)], raw)
+        gw = snap["nodes"][0]
+        self.assertEqual([(r["band"], r["ifname"], r["clients"]) for r in gw["radios"]], [("2.4G", "wl0", 1), ("5G", "wl1", 2)])
+        self.assertEqual(sorted((c["mac"][-2:], c["band"], c["rssi"]) for c in snap["clients"]),
+                         [("01", "5G", -48), ("02", "5G", -70), ("03", "2.4G", -60)])
 
 
 if __name__ == "__main__":
