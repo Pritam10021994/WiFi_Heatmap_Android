@@ -8,6 +8,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import mesh_collector as mc  # noqa: E402
 import mesh_hub as hub  # noqa: E402
 import rtkmap  # noqa: E402
+import nwamesh  # noqa: E402
 import json  # noqa: E402
 
 ONT, M1, M2, M3 = "88:f3:d5:77:11:57", "44:5e:82:79:c8:d6", "44:5e:82:79:c9:10", "44:5e:82:79:ca:40"
@@ -468,10 +469,67 @@ phy#0
         self.assertTrue(n["M1"]["online"])            # complete ARP entry
         self.assertFalse(n["M3"]["online"])           # incomplete ARP entry, no SSH
         self.assertEqual(mc.mac_owner("a2:f0:4c:43:a2:8a", {"ONT": {"90:f0:4c:43:a2:80"}}), "ONT")
+        # real bridge table: M1 and M3 are learned on the port that carries M2's Wi-Fi backhaul, so they sit behind M2
+        raw["ONT"]["brmacs"] = ("port no\tmac addr\t\tis local?\tageing timer\n  2\t04:7c:16:f7:ca:28\tno\t\t   0.01\n"
+                                " 11\t78:bb:5c:a2:a8:50\tno\t\t   0.62\n 11\t78:bb:5c:a7:90:e0\tno\t\t   0.96\n"
+                                " 11\t78:bb:5c:a9:93:00\tno\t\t   0.60\n 11\t92:bb:5c:a2:a8:5a\tno\t\t   0.06\n")
+        mc.BH_SEEN.clear()
+        snap = mc.build({}, [mc.Node(c) for c in cfgs], raw)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual([n[k]["parent"] for k in ("M1", "M2", "M3")], ["M2", "ONT", "M2"])
+        self.assertEqual([(c["mac"], c["node"], c["medium"]) for c in snap["clients"]], [("04:7c:16:f7:ca:28", "ONT", "ethernet")])
         # an unknown 4-address station (agent not in lab.json) is drawn as an agent, not a client
         mc.BH_SEEN.clear()
         snap = mc.build({}, [mc.Node(cfgs[0])], {"ONT": raw["ONT"]})
         self.assertEqual([(o["id"], o["parent"]) for o in snap["nodes"]], [("ONT", None), ("Agent-A85A", "ONT")])
+
+    def test_second_gateway_mesh_controller_file_and_event_log(self):
+        """mesh_nwa_info.json layout from the lab gateway (2026-12-21): router ids are MACs as little-endian numbers,
+        next-hop names the parent. M2 on the gateway over 5 GHz, M1 behind M2 over Wi-Fi, M3 behind M2 over Ethernet."""
+        rid = lambda mac: str(int.from_bytes(bytes.fromhex(mac.replace(":", "")), "little"))
+        self.assertEqual(rid("90:f0:4c:43:a2:80"), "141434402173072")
+        self.assertEqual(nwamesh.rid_mac(141434402173072), "90:f0:4c:43:a2:80")
+        gw, m1, m2, m3 = "90:f0:4c:43:a2:80", "78:bb:5c:a7:90:e0", "78:bb:5c:a2:a8:50", "78:bb:5c:a9:93:00"
+        ap = lambda mac, ip, nh, med, extra=None: {rid(mac): dict({
+            "hostname": "AAP321NK", "serial-num": "S" + mac[-2:], "hw-model": "AAP321NK", "ip-address": ip, "mac-address": mac.replace(":", "-"),
+            "online": True, "gateway": False, "backhaul-quality": "good", "next-hop": int(rid(nh)),
+            "links": [{"router-id": int(rid(nh)), "medium": med, "state": "active", "to-gateway": True, "data-rate-tx": 36000, "data-rate-rx": 648000}],
+            "radios": [{"medium": "wifi-5", "ssids": [{"bssid": mac[:-2] + "5a", "clients": [{"aa-bb-cc-00-00-07": {"mac-address": "aa-bb-cc-00-00-07", "rssi": -61}}]}]}],
+            "ethernet-clients": [{"6a-5b-7f-46-76-6a": {"mac-address": "6a-5b-7f-46-76-6a", "phy-rate": 0, "port-number": 0}}]}, **(extra or {}))}
+        j = {"network": {}, "aps": [ap(m2, "192.168.1.3", gw, "wifi-5"), ap(m1, "192.168.1.2", m2, "wifi-5"), ap(m3, "192.168.1.4", m2, "ethernet")]}
+        topo = nwamesh.parse_nwa(json.dumps(j, indent=4) + "\n")
+        self.assertEqual([(d["mac"][-5:], d["depth"], (d["parent"] or "")[-5:]) for d in topo["devices"]],
+                         [("a2:80", 0, ""), ("a8:50", 1, "a2:80"), ("90:e0", 2, "a8:50"), ("93:00", 2, "a8:50")])
+        cfgs = [{"id": "ONT", "ip": "192.168.1.1", "driver": "iw", "radios": "auto", "parent": None},
+                {"id": "M1", "ip": "192.168.1.2", "parent": "auto"}, {"id": "M2", "ip": "192.168.1.3", "parent": "auto"},
+                {"id": "M3", "ip": "192.168.1.4", "parent": "auto"}]
+        raw = {"ONT": {"iwdev": "", "meshnwa": json.dumps(j), "ifaddr": "br-lan 90:f0:4c:43:a2:80",
+                       "brmacs": "port no\tmac addr\t\tis local?\tageing timer\n 11\t78:bb:5c:a7:90:e0\tno\t\t   0.96\n",
+                       "brports": "eth0.0 1\nwlan1-5.sta2.10 11"}}
+        for c in cfgs[1:]:
+            raw[c["id"]] = {"error": "TimeoutError: timed out"}
+        mc.BH_SEEN.clear()
+        snap = mc.build({}, [mc.Node(c) for c in cfgs], raw)
+        n = {o["id"]: o for o in snap["nodes"]}
+        self.assertEqual({k: (n[k]["parent"], n[k]["backhaul"]["type"]) for k in ("M1", "M2", "M3")},
+                         {"M1": ("M2", "wifi"), "M2": ("ONT", "wifi"), "M3": ("M2", "wired")})
+        self.assertEqual(n["M2"]["backhaul"]["phyRateMbps"], 36.0)
+        self.assertEqual(snap["topology"]["shape"], "Hybrid")
+        self.assertIn(("aa:bb:cc:00:00:07", "M2", -61), [(c["mac"], c["node"], c["rssi"]) for c in snap["clients"]])
+        self.assertIn(("6a:5b:7f:46:76:6a", "ethernet"), [(c["mac"], c["medium"]) for c in snap["clients"]])
+        # event log: lines present at the first poll are history; later lines become events at poll time
+        tr = nwamesh.UssaTracker()
+        old = "USSA > Mon Dec 21 15:24:41 | NOTICE  | reported client=[92:bb:5c:a9:93:0a] assoc on vap=[wlan1-5]\n"
+        self.assertEqual(tr.feed(old, 1), [])
+        new = old + ("USSA > Mon Dec 21 15:34:35 | NOTICE  | reported client=[92:bb:5c:a9:93:0a] disassoc on vap=[wlan1-5], reason code=[8]\n"
+                     "USSA > Mon Dec 21 15:34:41 | NOTICE  | reason=[1], oldCh->newCh=[40]->[64], oldBw->newBw=[80MHz]->[160MHz], oldTxPower->newTxPower=[30.0]->[30.0]\n")
+        ev = tr.feed(new, 2)
+        self.assertEqual([(e["kind"], e.get("reason"), e["t"]) for e in ev], [("disassoc", 8, 2), ("channel", None, 2)])
+        with tempfile.TemporaryDirectory() as d:
+            h = hub.Hub({"interval": 5, "logAfterSec": 0.1}, d, demo=True)
+            h.ussa.feed(old, 1)
+            h.ussa_events(new, snap)
+            self.assertEqual([(e["type"], e["node"]) for e in h.events], [("BACKHAUL_DROP", "M3"), ("CHANNEL_CHANGE", "ONT")])
 
 
 if __name__ == "__main__":

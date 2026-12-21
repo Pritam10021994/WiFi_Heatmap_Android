@@ -27,6 +27,7 @@ Setup:
   python mesh_collector.py --parse dmesg.txt   # test the parser on a saved dmesg output
 """
 import rtkmap
+import nwamesh
 import argparse, json, os, queue, re, shutil, socket, struct, subprocess, sys, threading, time, pathlib, datetime
 
 EXAMPLE = {
@@ -285,11 +286,15 @@ def common_cmds(n):
     parts += ["echo '===MM ifaddr'", "for i in /sys/class/net/*; do echo ${i##*/} $(cat $i/address 2>/dev/null); done",
               "echo '===MM fdb'", "bridge fdb show 2>/dev/null",
               "echo '===MM brmacs'", "brctl showmacs br0 2>/dev/null; brctl showmacs br-lan 2>/dev/null",
-              "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"]
+              "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done; "
+              "for b in br0 br-lan; do brctl showstp $b 2>/dev/null | sed -n 's/^\\([^ ]*\\) (\\([0-9]*\\)).*/\\1 \\2/p'; done"]
     if n.get("rtkmap", n.get("driver") == "iw" and is_root(n)):   # Realtek EasyMesh controller files (read only)
         parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null; echo",
                   "echo '===MM meshlog'", "tail -n 300 /tmp/log/meshlog 2>/dev/null",
                   "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null; echo"]
+    if n.get("nwa", n.get("driver") == "iw" and is_root(n)):   # second gateway's mesh controller files (read only)
+        parts += ["echo '===MM meshnwa'", "cat /tmp/mesh_nwa_info.json 2>/dev/null; echo",
+                  "echo '===MM ussalog'", "tail -n 100 /tmp/ussawifievent.log 2>/dev/null"]
     if n.get("leases"):
         parts += ["echo '===MM leases'",
                   "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null",
@@ -737,6 +742,10 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
     Fills in agents the hub cannot log in to (or that are not in lab.json); returns {node id: (parent id, backhaul)}."""
     sec = raw.get(root) or {}
     topo = rtkmap.parse_topology(sec.get("meshtopo", ""))
+    if not topo["raw_ok"] or len(topo["devices"]) < 2:
+        nwa = nwamesh.parse_nwa(sec.get("meshnwa", ""))
+        if nwa["raw_ok"] and nwa["devices"]:
+            topo = nwa
     if not topo["raw_ok"]:
         return {}
     snap["controller"] = {"agents": max(0, len(topo["devices"]) - 1), "status": (sec.get("mapstatus") or "").strip()}
@@ -845,7 +854,17 @@ def resolve_topology(cfg, nodes, raw, snap):
                 ps.setdefault(port, set()).add(ow)
                 if ow == root and nid != root:
                     uplink[nid] = port
+    # bridge ports that carry an agent's Wi-Fi backhaul (its backhaul STA is learned there): never an Ethernet port
+    wifi_port = {}
+    for nid, fdb in fdbs.items():
+        for mac, port, local, age in fdb:
+            for ag, st in bh_sta.items():
+                if st.get("node") == nid and st.get("mac") == mac:
+                    wifi_port[(nid, port)] = ag
+
     def wired_port(nid, port):
+        if (nid, port) in wifi_port:
+            return False
         lan = cfgs.get(nid, {}).get("lanPorts")
         if lan:
             return port in lan
@@ -856,6 +875,10 @@ def resolve_topology(cfg, nodes, raw, snap):
             continue
         if o.get("viaController"):
             o["backhaul"] = dict(ctl.get(nid, (None, {}))[1] or {"type": "unknown"}, detectedBy="EasyMesh controller topology")
+            st = bh_sta.get(nid)
+            if st and o["backhaul"].get("type") in ("wifi", "unknown") and o["backhaul"].get("rssi") is None:
+                o["backhaul"].update(type="wifi", rssi=st.get("rssi"), seenBy=st["node"])   # as the parent's radio hears it
+                o["backhaul"].setdefault("phyRateMbps", st.get("phyDownMbps"))
             continue
         want = cfgs.get(nid, {}).get("backhaul", "auto")
         conf_parent = cfgs.get(nid, {}).get("parent", "auto")
@@ -881,6 +904,13 @@ def resolve_topology(cfg, nodes, raw, snap):
                 parent, port = _nearest(cands, portsets)
                 how = f"bridge table of {parent} ({port})"
                 bh = {"type": "wired", "linkMbps": 1000, "port": port}
+        if not parent and want != "wifi":   # learned behind another agent's Wi-Fi backhaul port: that agent is upstream
+            behind = [wifi_port[(p, port)] for p, fdb in fdbs.items() for mac, port, local, age in fdb
+                      if (p, port) in wifi_port and wifi_port[(p, port)] != nid and not local
+                      and mac_owner(mac, {nid: node_macs.get(nid, set())}) == nid]
+            if behind and nid not in ctl:
+                parent, how = behind[0], f"behind {behind[0]}'s Wi-Fi backhaul (bridge table)"
+                bh = {"type": "unknown"}
         if not parent and nid in ctl:
             parent, bh0 = ctl[nid]
             how = "EasyMesh controller topology"

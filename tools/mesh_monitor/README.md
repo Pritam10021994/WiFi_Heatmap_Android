@@ -97,6 +97,14 @@ never as a client, and draws it as `Agent-XXXX` when its MAC is not in lab.json.
 (`92:` / `a2:` / `a6:f0:4c:43:a2:8x` next to `90:f0:4c:43:a2:80`) are matched to their unit even though the first byte differs.
 An agent whose SSH is closed but that has a complete ARP entry on the gateway, or a backhaul link, is shown as online.
 
+Its mesh controller writes `/tmp/mesh_nwa_info.json` (read by `nwamesh.py`, on by default for an `iw` root, `"nwa": false` turns it off):
+every agent with IP, serial, model, online state, its `next-hop` (the parent unit; a router id is the unit's MAC as a little-endian
+number) and the active link's medium (`wifi-5` / `wifi-24` / Ethernet) and data rate, plus Wi-Fi and Ethernet clients per agent.
+That gives the real tree even when the agents' SSH is closed. Without the file, agents learned in the gateway's bridge table on the
+port that carries another agent's Wi-Fi backhaul are drawn behind that agent. `/tmp/ussawifievent.log` adds events:
+**Agent backhaul dropped** (failure, with the 802.11 reason code), **Agent backhaul connected**, **Client disassociated** (reason code)
+and **Channel change**. That log's clock is not the gateway's local time, so its lines are timed when the hub first sees them.
+
 `"rtkmap": false` because only the Zyxel has the Realtek EasyMesh controller files; agents behind another gateway are still found
 from their backhaul station on the gateway's radios and from the bridge tables, when their MACs are in lab.json.
 

@@ -36,12 +36,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import mesh_collector as mc  # noqa: E402
-import rtkmap  # noqa: E402
+import rtkmap
+import nwamesh  # noqa: E402
 
 ZONES = {"good": -60, "moderate": -70, "poor": -80}
 FAILURES = {"AP_STEER", "BAND_STEER", "CLIENT_LEAVE", "TOPOLOGY_CHANGE", "BACKHAUL_CHANGE", "NODE_DOWN",
             "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL", "STEER_REJECTED", "CLIENT_TIMEOUT",
-            "AGENT_TIMEOUT"}
+            "AGENT_TIMEOUT", "BACKHAUL_DROP"}
 LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Client joined", "CLIENT_LEAVE": "Wi-Fi client left",
           "WIRED_JOIN": "Ethernet client joined", "WIRED_LEAVE": "Ethernet client left", "TOPOLOGY_CHANGE": "Topology change",
           "BACKHAUL_CHANGE": "Backhaul change", "NODE_DOWN": "Node unreachable", "NODE_UP": "Node back",
@@ -49,14 +50,16 @@ LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Cl
           "INTERNET_PING_FAIL": "Internet ping failure", "VIDEO_STALL": "Video buffering", "ROAM": "Roam (same unit)",
           "THROUGHPUT": "Throughput test", "MARK": "Mark", "CHANNEL_CHANGE": "Channel change",
           "STEER_REQUEST": "Steering request (BTM accepted)", "STEER_REJECTED": "Steering request rejected", "CLIENT_TIMEOUT": "Client timed out",
-          "AGENT_TIMEOUT": "Agent timed out on the controller"}
+          "AGENT_TIMEOUT": "Agent timed out on the controller", "BACKHAUL_DROP": "Agent backhaul dropped",
+          "BACKHAUL_UP": "Agent backhaul connected", "CLIENT_DISASSOC": "Client disassociated"}
 # read-only commands run on every online node when a failure event is captured (override with "eventCmds" in lab.json)
 EVENT_CMDS = {
     "iw": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400", "iw dev",
            "for i in $(iw dev | awk '/Interface/{print $2}'); do echo \"== $i\"; iw dev $i station dump; done",
            "bridge fdb show 2>/dev/null || brctl showmacs br0", "cat /proc/net/arp",
            "tail -n 200 /tmp/log/meshlog 2>/dev/null", "cat /tmp/topology_json /tmp/airtel_mesh_topology /tmp/map_status 2>/dev/null",
-           "f=$(find /tmp /var -name easymesh_log.txt 2>/dev/null | head -n 1); [ -n \"$f\" ] && tail -n 300 \"$f\""],
+           "f=$(find /tmp /var -name easymesh_log.txt 2>/dev/null | head -n 1); [ -n \"$f\" ] && tail -n 300 \"$f\"",
+           "cat /tmp/mesh_nwa_info.json 2>/dev/null; tail -n 200 /tmp/ussawifievent.log 2>/dev/null; tail -n 150 /tmp/ai_controller.log 2>/dev/null"],
     "mtk": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400",
             "cat /proc/net/arp", "brctl showmacs br0 2>/dev/null || bridge fdb show",
             "cat ~/client_db.txt /client_db.txt /tmp/client_db.txt 2>/dev/null | tail -n 200"],
@@ -104,6 +107,7 @@ class Hub:
         self.pool = cf.ThreadPoolExecutor(max_workers=8)
         self.sim = Sim(cfg) if demo else None
         self.meshlog = rtkmap.MeshlogTracker(self.started)
+        self.ussa = nwamesh.UssaTracker()
         self.ctl_steer = {}         # client mac -> time of the last steer the controller logged
 
     # ------------------------------------------------------------------ collection
@@ -117,6 +121,8 @@ class Hub:
             root = next((n.cfg["id"] for n in self.nodes if mc.is_root(n.cfg)), None)
             if root and self.raw.get(root, {}).get("meshlog"):
                 self.controller_events(self.raw[root]["meshlog"], snap)   # first, so poll diffs don't double-report steers
+            if root and self.raw.get(root, {}).get("ussalog"):
+                self.ussa_events(self.raw[root]["ussalog"], snap)
         self.ingest(snap)
 
     def controller_events(self, text, snap):
@@ -138,6 +144,23 @@ class Hub:
                 self.ctl_steer[e["mac"]] = e["t"]
             self.add(e["type"], source="controller", t=e["t"], client=names.get(e["mac"]) or e["mac"], mac=e["mac"],
                      frm=e.get("frm", ""), to=e.get("to", ""), note=e.get("note", ""))
+
+    def ussa_events(self, text, snap):
+        """Second gateway's Wi-Fi event log: backhaul drops of agents (with reason code), client disassociations, channel changes."""
+        node_macs = {o["id"]: set(o.get("macs") or []) for o in snap["nodes"]}
+        root = next((o["id"] for o in snap["nodes"] if o["role"] == "controller"), "")
+        names = {c["mac"]: c.get("name") or "" for c in snap["clients"]}
+        for e in self.ussa.feed(text, now_ms()):
+            if e["kind"] == "channel":
+                self.add("CHANNEL_CHANGE", source="gateway", t=e["t"], node=root, frm=e["frm"], to=e["to"], note=e["note"])
+                continue
+            agent = mc.mac_owner(e["mac"], node_macs)
+            if agent and agent != root:
+                self.add("BACKHAUL_DROP" if e["kind"] == "disassoc" else "BACKHAUL_UP", source="gateway", t=e["t"], node=agent,
+                         mac=e["mac"], note=f"{agent}: {e['note']}")
+            elif e["kind"] == "disassoc":
+                self.add("CLIENT_DISASSOC", source="gateway", t=e["t"], node=root, mac=e["mac"],
+                         client=names.get(e["mac"]) or e["mac"], note=e["note"])
 
     def loop(self):
         while True:
