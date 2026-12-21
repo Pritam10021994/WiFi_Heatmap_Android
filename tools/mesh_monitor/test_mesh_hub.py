@@ -587,6 +587,9 @@ phy#0
         self.assertEqual({k: (n[k]["parent"], n[k]["backhaul"]["type"], n[k]["backhaul"].get("phyRateMbps")) for k in ("M1", "M2", "M3")},
                          {"M1": ("ONT", "wifi", 36.0), "M2": ("M1", "wifi", 2401.0), "M3": ("M1", "wifi", 1729.0)})
         self.assertEqual(n["M1"]["backhaul"]["rssi"], -18)
+        self.assertIsNone(n["M2"]["backhaul"].get("rssi"))
+        self.assertIn("M1's radio", n["M2"]["backhaul"]["rssiNote"])
+        self.assertNotIn("rssiNote", n["M1"]["backhaul"])
         self.assertEqual([(c["mac"], c["node"], c["medium"]) for c in snap["clients"]], [("04:7c:16:f7:ca:28", "ONT", "ethernet")])
         self.assertEqual(snap["topology"]["shape"], "Hybrid")
 

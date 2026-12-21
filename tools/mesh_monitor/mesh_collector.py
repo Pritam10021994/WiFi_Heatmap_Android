@@ -918,6 +918,10 @@ def resolve_topology(cfg, nodes, raw, snap):
                 o["backhaul"].setdefault("phyRateMbps", st.get("phyDownMbps"))
             if st and st.get("downMbps") is not None:       # the parent's counters for this link beat the controller's
                 o["backhaul"].update(downMbps=st["downMbps"], upMbps=st.get("upMbps"))
+            par = ctl.get(nid, (None,))[0]
+            if o["backhaul"].get("type") == "wifi" and o["backhaul"].get("rssi") is None and par:
+                o["backhaul"]["rssiNote"] = (f"Only {par}'s radio measures this link, and the hub cannot log in to {par}; "
+                                             "the gateway's mesh file gives the link rate but no RSSI")
             continue
         want = cfgs.get(nid, {}).get("backhaul", "auto")
         conf_parent = cfgs.get(nid, {}).get("parent", "auto")
