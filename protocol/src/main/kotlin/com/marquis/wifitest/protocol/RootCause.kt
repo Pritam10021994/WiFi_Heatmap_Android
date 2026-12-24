@@ -121,8 +121,8 @@ object RootCauseAnalyzer {
                 fix = "Phone driver issue: reboot the phone; exclude it if it repeats.")
             CdStage.WIFI_ON, CdStage.CONNECT -> return connect(run, it, e, ll, llEv)
             CdStage.IPV4 -> return ipv4(it, e, ll, llEv)
-            CdStage.IPV6 -> return ipv6(run, it, e, ll, llEv)
-            CdStage.PING4, CdStage.PING6 -> return ping(run, it, e, ll, llEv)
+            CdStage.IPV6 -> return wanDown(it, ll) ?: ipv6(run, it, e, ll, llEv)
+            CdStage.PING4, CdStage.PING6 -> return (if (!e.netLost) wanDown(it, ll) else null) ?: ping(run, it, e, ll, llEv)
             else -> {}
         }
         return RootCause("RC-UNKNOWN", "Unclassified", reason.ifBlank { "Failed" }, reason, "Unknown", "", "Low", llEv)
@@ -139,12 +139,15 @@ object RootCauseAnalyzer {
                 fix = "Phone driver/firmware hang: reboot the phone.")
             "status 17" in lr || "client limit" in lr -> RootCause("RC-L2-CLIENTLIMIT", "Association / authentication", "ONT refused association: client limit reached",
                 "${it.reason}. Lower layer: $ll", "ONT", "L2 Wi-Fi", "High", llEv, "Raise the ONT's max-associated-stations or reduce clients on this radio.")
+            // a rejected passphrase is checked before "association rejected": with WPA3-SAE or WPA2/WPA3 mixed mode a wrong
+            // password also shows up as an association / authentication reject, which is the consequence, not the cause
+            wrongKey(it, lr, r) -> RootCause("RC-L2-HANDSHAKE", "Association / authentication", "WPA 4-way handshake failed",
+                listOfNotNull(it.reason, ll).joinToString(". Lower layer: "), "ONT + client", "L2 Wi-Fi", if (ll != null || keyLine(it) != null) "High" else "Medium",
+                (llEv + listOfNotNull(keyLine(it))).distinct(),
+                "Check passphrase and WPA2/WPA3/PMF mode; repeated EAPOL loss points at RF or ONT load.")
             "association rejected" in lr || "association rejected" in r -> RootCause("RC-L2-ASSOC-REJECT", "Association / authentication", "ONT rejected / ignored association",
                 listOfNotNull(it.reason, ll).joinToString(". Lower layer: "), "ONT", "L2 Wi-Fi", if (ll != null) "High" else "Medium", llEv,
                 "Check ONT MAC filter / ACL, client limit and band steering; compare scan RSSI.")
-            "wrong_key" in lr || "4-way" in lr || "handshake" in r -> RootCause("RC-L2-HANDSHAKE", "Association / authentication", "WPA 4-way handshake failed",
-                listOfNotNull(it.reason, ll).joinToString(". Lower layer: "), "ONT + client", "L2 Wi-Fi", if (ll != null) "High" else "Medium", llEv,
-                "Check passphrase and WPA2/WPA3/PMF mode; repeated EAPOL loss points at RF or ONT load.")
             "authentication timeout" in r -> RootCause("RC-L2-AUTH-TIMEOUT", "Association / authentication", "ONT did not answer 802.11 authentication",
                 it.reason, "ONT", "L2 Wi-Fi", "Medium", llEv, "Check ONT radio load / interference on channel ${run.baseline.channel}.")
             "disconnected by ap" in lr -> RootCause("RC-L2-DEAUTH", "Link stability", "ONT disconnected the phone during connect", "${it.reason}. Lower layer: $ll",
@@ -160,6 +163,35 @@ object RootCauseAnalyzer {
             else -> RootCause("RC-L2-CONNECT-TIMEOUT", "Association / authentication", "Auto-connect timed out", listOfNotNull(it.reason, ll).joinToString(". Lower layer: "),
                 "Unknown", "L2 Wi-Fi", if (ll != null) "Medium" else "Low", llEv, "Grant READ_LOGS to get the exact 802.11 status/reason code.")
         }
+    }
+
+    private fun keyLine(it: CdIteration): String? = it.logLines.lastOrNull { l -> LowerLayerLog.wrongKey(l) }
+
+    private fun wrongKey(it: CdIteration, lr: String, r: String): Boolean =
+        "wrong_key" in lr || "wrong_password" in lr || "wrong password" in lr || "pre-shared key" in lr || "4-way" in lr ||
+            "handshake" in r || keyLine(it) != null
+
+    /**
+     * WAN down while Wi-Fi and the LAN are fine: IPv4 came from the ONT but Android never validated internet, and either
+     * the ONT's DNS refused queries (rcode 5) or the internet ping failed with "no internet". IPv6 then fails first
+     * (the ONT has no WAN prefix to advertise: link-local or ULA only), but the WAN is the cause.
+     */
+    private fun wanDown(it: CdIteration, ll: String?): RootCause? {
+        if (it.ipv4Ms == null || it.validatedMs != null) return null
+        val dns = it.logLines.lastOrNull { l -> LowerLayerLog.dnsRefused(l) } ?: ll?.takeIf { c -> "rcode 5" in c }
+        val p4 = it.ping4?.takeIf { p -> p.sent > 0 && p.received == 0 && "no internet" in p.reason.lowercase(Locale.US) }
+        if (dns == null && p4 == null) return null
+        val ev = listOfNotNull(
+            "IPv4 ${it.link.ipv4.ifBlank { "address" }} from the ONT after ${s1(it.ipv4Ms)}, Android never validated internet",
+            p4?.let { p -> "IPv4 ping ${p.target} ${p.received}/${p.sent}: ${p.reason}" },
+            dns?.let { d -> "DNS: ${d.trim().takeLast(160)}" },
+        )
+        return RootCause("RC-WAN-DOWN", "Internet / upstream", "No internet path through the ONT (WAN down)",
+            "Wi-Fi and the ONT's LAN worked (association, IPv4 from DHCP), but nothing reached the internet" +
+                (if (dns != null) "; the ONT's DNS refused queries (rcode 5 REFUSED), which it does when it has no upstream" else "") +
+                (if (it.failStage == CdStage.IPV6) ". IPv6 failed first only because the ONT has no WAN prefix to advertise." else "."),
+            "Upstream / ISP", "Internet", if (dns != null) "High" else "Medium", ev + it.logLines.takeLast(2),
+            "Check the ONT WAN / PPPoE / PON status at that time (fiber, OLT, ISP); the IPv6 or ping failure is a consequence.")
     }
 
     private fun ipv4(it: CdIteration, e: Evidence, ll: String?, llEv: List<String>): RootCause {
