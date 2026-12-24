@@ -61,6 +61,7 @@ object Routes {
     const val UX = "ux"
     const val MESH = "mesh"
     const val BOOT = "boot"
+    const val SEC = "sec"
 }
 
 class MainActivity : ComponentActivity() {
@@ -150,6 +151,7 @@ private fun AppRoot(vm: AppViewModel) {
                     onSteering = { nav.navigate(Routes.UX) },
                     onMesh = { nav.navigate(Routes.MESH) },
                     onBootup = { nav.navigate(Routes.BOOT) },
+                    onSecurity = { nav.navigate(Routes.SEC) },
                     onSettings = { nav.navigate(Routes.SETTINGS) },
                     onLogout = {
                         vm.logout()
@@ -182,6 +184,7 @@ private fun AppRoot(vm: AppViewModel) {
             composable(Routes.BOOT) { com.marquis.wifiheatmap.ui.screens.BootScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.UX) { com.marquis.wifiheatmap.ui.screens.UxScreen(vm, onBack = { nav.popBackStack() }) }
             composable(Routes.MESH) { com.marquis.wifiheatmap.ui.screens.MeshScreen(vm, onBack = { nav.popBackStack() }) }
+            composable(Routes.SEC) { com.marquis.wifiheatmap.ui.screens.SecScreen(vm, onBack = { nav.popBackStack() }) }
         }
 
         SnackbarHost(

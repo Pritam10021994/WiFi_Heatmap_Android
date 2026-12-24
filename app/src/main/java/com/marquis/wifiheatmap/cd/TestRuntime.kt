@@ -43,6 +43,8 @@ class TestRuntime private constructor(val app: Context) {
     val boot = com.marquis.wifiheatmap.boot.BootEngine(app, link)
     /** Test 6 – live mesh monitor (topology, steering, browsing / VoIP / video KPIs, per-failure logs) with the lab PC hub. */
     val mesh = com.marquis.wifiheatmap.mesh.MeshEngine(app, link) { ux.labels() }
+    /** Test 7 – Wi-Fi security validation (pinned lab SSID: wrong-password rejection + control + lockout). */
+    val sec = com.marquis.wifiheatmap.sec.SecEngine(app, link)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     init {
