@@ -138,7 +138,7 @@ for ($i = 0; $i -lt $its.Count; $i++) {
 $pick = @($its | Where-Object { $All -or $_.Result -ne 'PASS' })
 if ($pick.Count -eq 0) { Write-Host 'No failed iterations in the CSV (use -All to cut every iteration).' -ForegroundColor Yellow; return }
 
-$KEEP = 'wpa_supplicant|CTRL-EVENT|WifiClientModeImpl|WifiNetworkSelector|WifiService|WifiConnectivityManager|ClientModeImpl|SupplicantStaIfaceHal|IpClient|DhcpClient|NetworkMonitor|ConnectivityService|NetworkAgent|WNM|BTM|AIRPLANE|airplane_mode|RestrictBackground|setWifiEnabled|ONT WiFi|wifiheatmap'
+$KEEP = 'wpa_supplicant|CTRL-EVENT|WifiClientModeImpl|WifiNetworkSelector|WifiService|WifiConnectivityManager|ClientModeImpl|SupplicantStaIfaceHal|IpClient|DhcpClient|NetworkMonitor|ConnectivityService|NetworkAgent|WNM|BTM|AIRPLANE|airplane_mode|RestrictBackground|setWifiEnabled|server rejected query|ONT WiFi|wifiheatmap'
 $files = foreach ($p in $pick) {
     $code = ($p.Code -replace '[^A-Za-z0-9-]+', '_').Trim('_'); if (-not $code) { $code = 'none' }
     Join-Path $OutDir ('{0}_iter{1:000}_{2}_{3}.log' -f ($p.Device -replace '[^A-Za-z0-9]+', '-'), $p.Iteration, $p.Result, $code)
@@ -152,7 +152,7 @@ Write-Host ("Done in {0:N0} s - {1:N0} log lines read." -f $sw.Elapsed.TotalSeco
 
 # ------------------------------------------------------------------ evidence per iteration
 $RULES = @(
-    @{ rx = 'WRONG_KEY|4-Way Handshake failed|pre-shared key may be incorrect|reason=15\b'; code = 'RC-L2-HANDSHAKE'; what = 'wrong key / 4-way handshake failed' }
+    @{ rx = 'WRONG_KEY|WRONG_PASSWORD|4-Way Handshake failed|pre-shared key may be incorrect|reason=15\b'; code = 'RC-L2-HANDSHAKE'; what = 'wrong key / 4-way handshake failed' }
     @{ rx = 'ASSOC-REJECT.*status_code=17\b'; code = 'RC-L2-CLIENTLIMIT'; what = 'association rejected: too many stations (17)' }
     @{ rx = 'ASSOC-REJECT|AUTH-REJECT'; code = 'RC-L2-ASSOC-REJECT'; what = 'association / authentication rejected' }
     @{ rx = 'Authentication timed out|authentication.*timed? ?out'; code = 'RC-L2-AUTH-TIMEOUT'; what = 'authentication timed out' }
@@ -165,6 +165,7 @@ $RULES = @(
     @{ rx = 'DHCPOFFER'; code = ''; what = 'DHCPOFFER received' }
     @{ rx = 'DHCPACK'; code = ''; what = 'DHCPACK received' }
     @{ rx = 'onProvisioningFailure|PROVISIONING_FAIL'; code = 'RC-L3-DHCP4-TIMEOUT / RC-L3-V6-NONE'; what = 'IP provisioning failed' }
+    @{ rx = 'server rejected query|rcode\s*=\s*5\b'; code = 'RC-WAN-DOWN'; what = 'ONT DNS refused queries (rcode 5): WAN down' }
     @{ rx = 'NOT_VALIDATED|PROBE_(DNS|HTTP).*(FAIL|fail)'; code = 'RC-WAN-DOWN'; what = 'Android validation failed' }
     @{ rx = 'BEACON-LOSS|SIGNAL-CHANGE'; code = 'OBS-PING-LOSS'; what = 'beacon loss / signal change' }
     @{ rx = 'airplane_mode_on.*1|AIRPLANE_MODE.*true'; code = 'RC-SETUP-AIRPLANE'; what = 'airplane mode on' }

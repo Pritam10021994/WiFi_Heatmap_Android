@@ -16,7 +16,7 @@ object LowerLayerLog {
             "WifiConnectivityManager|WifiNetworkSelector|SupplicantStaIface|WifiService|WifiScoreReport|WifiLastResortWatchdog|" +
             "DhcpClient|IpClient|IpReachabilityMonitor|NetworkMonitor|ConnectivityService|NetworkStack|NetworkAgent|" +
             "CTRL-EVENT|WPA:|EAPOL|ASSOCIATION_REJECTION|AUTHENTICATION_FAILURE|DISABLED_|wlan0|cnss|IP_CONFIGURATION|" +
-            "PROVISIONING|LOST_PROVISIONING|DHCP|dhcp",
+            "PROVISIONING|LOST_PROVISIONING|DHCP|dhcp|server rejected query",
     )
 
     /** logcat -v threadtime: "12-01 07:25:31.123  1234  5678 I tag: msg" → epoch ms. */
@@ -66,7 +66,15 @@ object LowerLayerLog {
     private val DISCONNECTED = Regex("CTRL-EVENT-DISCONNECTED.*?reason=(\\d+)")
     private val TEMP_DISABLED = Regex("CTRL-EVENT-SSID-TEMP-DISABLED.*?reason=([A-Z_]+)")
     private val DISABLED_REASON = Regex("\\b(DISABLED_[A-Z_]+|NETWORK_SELECTION_DISABLED_[A-Z_]+)\\b")
-    private val WRONG_KEY = Regex("WRONG_KEY|pre-shared key may be incorrect|4-Way Handshake failed|PSK may be wrong", RegexOption.IGNORE_CASE)
+    private val WRONG_KEY = Regex("WRONG_KEY|WRONG_PASSWORD|pre-shared key may be incorrect|4-Way Handshake failed|PSK may be wrong", RegexOption.IGNORE_CASE)
+    /** DNS proxy on the ONT answering REFUSED (rcode 5): it has no upstream, i.e. the WAN is down while Wi-Fi is up. */
+    private val DNS_REFUSED = Regex("server rejected query|rcode\\s*=\\s*5\\b", RegexOption.IGNORE_CASE)
+
+    /** A log line saying the passphrase was rejected (4-way handshake / SAE / Android's wrong-password disable). */
+    fun wrongKey(line: String): Boolean = WRONG_KEY.containsMatchIn(line)
+
+    /** A log line saying the ONT's DNS refused queries (rcode 5): the WAN-down signature. */
+    fun dnsRefused(line: String): Boolean = DNS_REFUSED.containsMatchIn(line)
     private val DHCP_BAD = Regex("DhcpClient.*?(NAK|DECLINE|[Tt]imeout|timed out|conflict|abort|Error)|DHCP.*?(NAK|timeout|failure|failed)", RegexOption.IGNORE_CASE)
     private val PROV_FAIL = Regex("onProvisioningFailure|LOST_PROVISIONING|ProvisioningFailure|provisioning fail|IP_CONFIGURATION_LOST|CMD_IP_CONFIGURATION_LOST", RegexOption.IGNORE_CASE)
     private val PROBE = Regex("NetworkMonitor.*?(PROBE_(?:DNS|HTTP|HTTPS|FALLBACK)\\S*).*?(?:ret=|code=)(\\d+)")
@@ -114,11 +122,12 @@ object LowerLayerLog {
                 evidence += l
             }
             TEMP_DISABLED.find(l)?.let { m ->
-                causes += 2 to "wpa_supplicant temporarily disabled the SSID – ${m.groupValues[1]}" +
+                causes += (if (m.groupValues[1] == "WRONG_KEY") 0 else 2) to "wpa_supplicant temporarily disabled the SSID – ${m.groupValues[1]}" +
                     (if (m.groupValues[1] == "WRONG_KEY") " (passphrase rejected in the 4-way handshake)" else "")
                 evidence += l
             }
-            if (WRONG_KEY.containsMatchIn(l)) { causes += 2 to "4-way handshake failed – pre-shared key rejected"; evidence += l }
+            // a rejected passphrase outranks the association / authentication reject it causes (WPA3-SAE, mixed mode)
+            if (WRONG_KEY.containsMatchIn(l) && TEMP_DISABLED.find(l) == null) { causes += 0 to "4-way handshake failed – pre-shared key rejected (wrong password)"; evidence += l }
             DISCONNECTED.find(l)?.let { m ->
                 if (!l.contains("locally_generated=1")) {
                     val c = m.groupValues[1].toInt()
@@ -139,6 +148,7 @@ object LowerLayerLog {
                 val code = m.groupValues[2].toInt()
                 if (code != 204 && code != 200) { causes += 7 to "Internet validation probe ${m.groupValues[1]} returned $code"; evidence += l }
             }
+            if (!early && DNS_REFUSED.containsMatchIn(l)) { causes += 7 to "DNS server refused queries (rcode 5 REFUSED) – ONT has no upstream: WAN down"; evidence += l }
             if (!early && VALIDATION_FAIL.containsMatchIn(l)) { causes += 8 to "Android internet validation failed: ${l.substringAfter(": ", l).take(160)}"; evidence += l }
         }
         val best = causes.minByOrNull { it.first }?.second ?: ""
