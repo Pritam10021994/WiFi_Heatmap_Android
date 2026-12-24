@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SyncAlt
 import androidx.compose.material.icons.rounded.Visibility
@@ -190,6 +191,7 @@ fun HomeScreen(
     onSteering: () -> Unit = {},
     onMesh: () -> Unit = {},
     onBootup: () -> Unit = {},
+    onSecurity: () -> Unit = {},
     onConnDisc: () -> Unit,
     onSettings: () -> Unit,
     onLogout: () -> Unit,
@@ -246,6 +248,12 @@ fun HomeScreen(
                 ActionTile(
                     "Mesh live monitor", "Test 6 · ONT + M1/M2/M3 topology, steering, browsing / VoIP / video KPIs · logs per failure",
                     Icons.Rounded.AccountTree, Brand.Primary, Modifier.fillMaxWidth(), onMesh,
+                )
+            }
+            item {
+                ActionTile(
+                    "WiFi security validation", "Test 7 · lab SSID WPA2/WPA3 + PMF · wrong-password rejection, control, lockout",
+                    Icons.Rounded.Security, Brand.Red, Modifier.fillMaxWidth(), onSecurity,
                 )
             }
             item {
