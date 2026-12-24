@@ -27,7 +27,15 @@ Setup:
   python mesh_collector.py --parse dmesg.txt   # test the parser on a saved dmesg output
 """
 import rtkmap
+import nwamesh
 import argparse, json, os, queue, re, shutil, socket, struct, subprocess, sys, threading, time, pathlib, datetime
+import logging
+
+# paramiko prints a full traceback from its own thread for every failed handshake (an agent that closes port 22, for one);
+# the hub already reports each node's error on the map and in --test-login, so keep the console readable
+logging.getLogger("paramiko").addHandler(logging.NullHandler())
+logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+logging.getLogger("paramiko").propagate = False
 
 EXAMPLE = {
     "interval": 5,
@@ -229,7 +237,25 @@ def parse_iw_dev(text):
             m = re.match(r"txpower ([\d.]+)", t)
             if m:
                 cur["txpower"] = float(m.group(1))
+            m = re.match(r"type (\S+)", t)
+            if m:
+                cur["type"] = m.group(1)
     return out
+
+
+def band_of(freq):
+    return None if not freq else "2.4G" if freq < 3000 else "5G" if freq < 5935 else "6G"
+
+
+def iw_aps(n, dev):
+    """[(band, ifname)] of the node's Wi-Fi AP interfaces: the lab.json "radios" names, or, with "radios": "auto"
+    (or none given), every interface that 'iw dev' lists as type AP on a channel, so any mac80211 gateway or AP works
+    without knowing its interface names."""
+    r = n.get("radios")
+    if isinstance(r, dict) and r:
+        return list(r.items())
+    return sorted(((band_of(d.get("freq")), ifc) for ifc, d in dev.items()
+                   if d.get("type", "AP") in ("AP", "AP/VLAN") and band_of(d.get("freq"))), key=lambda x: (x[0], len(x[1]), x[1]))
 
 
 # 2x2 HE PHY by channel width, for the app's capacity estimate
@@ -240,9 +266,14 @@ PHY_2X2 = {20: 287, 40: 574, 80: 1201, 160: 2402, 320: 4804}
 def node_cmd(n):
     if n.get("driver") == "iw":
         parts = ["echo '===MM iwdev'", "iw dev"]
-        for ifc in list(n.get("radios", {}).values()) + list(n.get("backhaulBss", [])):
-            parts += [f"echo '===MM sta_{ifc}'", f"iw dev {ifc} station dump",
-                      f"echo '===MM survey_{ifc}'", f"iw dev {ifc} survey dump"]
+        r = n.get("radios")
+        if isinstance(r, dict) and r:
+            for ifc in list(r.values()) + list(n.get("backhaulBss", [])):
+                parts += [f"echo '===MM sta_{ifc}'", f"iw dev {ifc} station dump",
+                          f"echo '===MM survey_{ifc}'", f"iw dev {ifc} survey dump"]
+        else:   # "radios": "auto": every interface iw knows
+            parts += ["for i in $(iw dev | sed -n 's/^[[:space:]]*Interface //p'); do echo \"===MM sta_$i\"; iw dev $i station dump;"
+                      " echo \"===MM survey_$i\"; iw dev $i survey dump; done"]
         return "; ".join(parts + common_cmds(n))
     radios = list(n.get("radios", {}).values()) + list(n.get("apcli", []))
     parts = []
@@ -262,11 +293,15 @@ def common_cmds(n):
     parts += ["echo '===MM ifaddr'", "for i in /sys/class/net/*; do echo ${i##*/} $(cat $i/address 2>/dev/null); done",
               "echo '===MM fdb'", "bridge fdb show 2>/dev/null",
               "echo '===MM brmacs'", "brctl showmacs br0 2>/dev/null; brctl showmacs br-lan 2>/dev/null",
-              "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"]
+              "echo '===MM brports'", "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done; "
+              "for b in br0 br-lan; do brctl showstp $b 2>/dev/null | sed -n 's/^\\([^ ]*\\) (\\([0-9]*\\)).*/\\1 \\2/p'; done"]
     if n.get("rtkmap", n.get("driver") == "iw" and is_root(n)):   # Realtek EasyMesh controller files (read only)
         parts += ["echo '===MM meshtopo'", "cat /tmp/topology_json 2>/dev/null; echo",
                   "echo '===MM meshlog'", "tail -n 300 /tmp/log/meshlog 2>/dev/null",
                   "echo '===MM mapstatus'", "cat /tmp/map_status 2>/dev/null; echo"]
+    if n.get("nwa", n.get("driver") == "iw" and is_root(n)):   # second gateway's mesh controller files (read only)
+        parts += ["echo '===MM meshnwa'", "cat /tmp/mesh_nwa_info.json 2>/dev/null; echo",
+                  "echo '===MM ussalog'", "tail -n 100 /tmp/ussawifievent.log 2>/dev/null"]
     if n.get("leases"):
         parts += ["echo '===MM leases'",
                   "cat /tmp/dhcp.leases /var/dhcp.leases /tmp/udhcpd.leases /var/udhcpd.leases 2>/dev/null",
@@ -496,6 +531,8 @@ class Node:
                 raise
 
     def poll(self):
+        if self.cfg.get("ssh") is False:     # lab.json "ssh": false: never log in, draw the node from the gateway's data
+            return {"error": "no SSH (\"ssh\": false in lab.json); shown from the gateway's data"}
         # a node that can't be reached is retried every 60 s, not every poll, so it doesn't slow the others down
         if getattr(self, "fail_until", 0) > time.time():
             return {"error": self.last_error + " (retry in %d s)" % (self.fail_until - time.time())}
@@ -504,12 +541,20 @@ class Node:
             self.fail_until = 0
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
+            if re.search(r"protocol banner|Connection reset|closed by remote|EOF", str(e) + type(e).__name__, re.I):
+                self.last_error = ("SSH refused: port 22 answers but the server closes the connection at once "
+                                   "(SSH not allowed on this unit / from this PC). Set \"ssh\": false for it in lab.json")
             self.fail_until = time.time() + self.cfg.get("retrySec", 60)
+            if not getattr(self, "warned", False):
+                self.warned = True
+                print(f"{self.cfg['id']} ({self.cfg.get('ip')}): {self.last_error}")
             return {"error": self.last_error}
+        self.warned = False
         return sections(text)
 
 
 def build(cfg, nodes, raw):
+    normalize_cfg({"nodes": [x.cfg for x in nodes]})
     now = time.time()
     snap = {"source": "mesh_collector", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "wanMbps": cfg.get("wanMbps", 1000), "ponLink": cfg.get("ponLink", ""), "nodes": [], "clients": []}
@@ -566,9 +611,13 @@ def build(cfg, nodes, raw):
             out["uptimeS"] = int(float(s["uptime"].split()[0]))
         # throughput per Wi-Fi interface from byte counters
         down = up = 0.0
+        iwd = parse_iw_dev(s.get("iwdev", "")) if n.get("driver") == "iw" else {}
+        aps = {ifc for _, ifc in iw_aps(n, iwd) if iwd.get(ifc, {}).get("type") != "AP/VLAN"}   # agents' backhaul is not "served"
         if dt and node.prev_net:
+            out["_ifRate"] = {ifc: (max(0, tx - node.prev_net[ifc][1]) * 8 / dt / 1e6, max(0, rx - node.prev_net[ifc][0]) * 8 / dt / 1e6)
+                              for ifc, (rx, tx) in net.items() if ifc in node.prev_net}   # (down to the port, up from it)
             for ifc, (rx, tx) in net.items():
-                fh = (ifc in n.get("radios", {}).values()) if n.get("driver") == "iw" else re.match(r"^ra[ix]?\d+$|^rax\d+$", ifc)
+                fh = (ifc in aps) if n.get("driver") == "iw" else re.match(r"^ra[ix]?\d+$|^rax\d+$", ifc)
                 if fh and ifc in node.prev_net:
                     prx, ptx = node.prev_net[ifc]
                     down += max(0, tx - ptx) * 8 / dt / 1e6
@@ -614,7 +663,23 @@ BH_SEEN = {}  # node id -> {bSTA mac: station fields} on that node's backhaul BS
 
 
 def is_root(n):
-    return bool(n.get("root")) or n.get("parent") in (None, "", "none")
+    """The gateway: "root": true, or "parent": null written out. A node without a "parent" key is an agent ("auto")."""
+    return bool(n.get("root")) or ("parent" in n and n["parent"] in (None, "", "none"))
+
+
+def normalize_cfg(cfg):
+    """Exactly one root: the first node marked as root, else the first node in lab.json. Everything else is an agent."""
+    nodes = cfg.get("nodes") or []
+    roots = [n for n in nodes if is_root(n)]
+    root = roots[0] if roots else (nodes[0] if nodes else None)
+    for n in nodes:
+        if n is root:
+            n["parent"] = None
+        elif is_root(n) or "parent" not in n:
+            if is_root(n):
+                print(f"lab.json: {n['id']} is also marked as the gateway; treating it as an agent (gateway = {root['id']})")
+            n["parent"], n["root"] = "auto", False
+    return cfg
 
 
 # ---------------------------------------------------------------- topology + wired clients
@@ -660,7 +725,8 @@ def _oct(m):
 
 
 def mac_owner(mac, node_macs):
-    """Node that owns this MAC: exact, else the same unit by MAC adjacency (bytes 2-5 equal, last byte within 16)."""
+    """Node that owns this MAC: exact, else the same unit by MAC adjacency (bytes 2-5 equal, last byte within 16,
+    first byte equal or locally administered)."""
     mac = (mac or "").lower()
     if not MAC.match(mac):
         return None
@@ -671,7 +737,8 @@ def mac_owner(mac, node_macs):
     for nid, ms in node_macs.items():
         for m in ms:
             q = _oct(m)
-            if o[1:5] == q[1:5] and (o[0] | 2) == (q[0] | 2) and abs(o[5] - q[5]) <= 16 and abs(o[5] - q[5]) < best[1]:
+            same_first = (o[0] | 2) == (q[0] | 2) or (o[0] & 2) or (q[0] & 2)   # 92:f0:.. / a6:f0:.. are VAPs of 90:f0:..
+            if o[1:5] == q[1:5] and same_first and abs(o[5] - q[5]) <= 16 and abs(o[5] - q[5]) < best[1]:
                 best = (nid, abs(o[5] - q[5]))
     return best[0]
 
@@ -711,6 +778,10 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
     Fills in agents the hub cannot log in to (or that are not in lab.json); returns {node id: (parent id, backhaul)}."""
     sec = raw.get(root) or {}
     topo = rtkmap.parse_topology(sec.get("meshtopo", ""))
+    if not topo["raw_ok"] or len(topo["devices"]) < 2:
+        nwa = nwamesh.parse_nwa(sec.get("meshnwa", ""))
+        if nwa["raw_ok"] and nwa["devices"]:
+            topo = nwa
     if not topo["raw_ok"]:
         return {}
     snap["controller"] = {"agents": max(0, len(topo["devices"]) - 1), "status": (sec.get("mapstatus") or "").strip()}
@@ -731,8 +802,7 @@ def controller_view(cfg, cfgs, raw, snap, node_macs, outs, root):
         ids[d["mac"]] = nid
         if d["depth"]:
             outs[nid].update(model=d.get("model"), serial=d.get("serial"), alMac=d["mac"], firmware=d.get("version"))
-            if outs[nid].get("viaController") and d["backhaul"].get("downMbps") is not None:
-                outs[nid]["servedDownMbps"], outs[nid]["servedUpMbps"] = d["backhaul"]["downMbps"], d["backhaul"]["upMbps"]
+            NWA_METER.apply(d["mac"], d["backhaul"], time.time() * 1000)
             res[nid] = (ids.get(d["parent"], root), d["backhaul"])
             if outs[nid].get("viaController"):
                 outs[nid]["parent"] = res[nid][0]
@@ -784,14 +854,31 @@ def resolve_topology(cfg, nodes, raw, snap):
         else:
             keep.append(c)
     snap["clients"] = keep
+    ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
+    # after the controller view, which knows every agent's MACs: only truly unknown 4-address stations become Agent-XXXX
+    for nid, bl in list(BH_SEEN.items()):
+        for mac in bl:
+            if not mac_owner(mac, node_macs) and nid in outs:   # agent not in lab.json: draw it from its backhaul link
+                aid = "Agent-" + mac[-5:].replace(":", "").upper()
+                outs[aid] = {"id": aid, "ip": "", "role": "agent", "parent": None, "online": True, "radios": [], "viaGateway": True,
+                             "macs": [mac], "driver": "seen"}
+                snap["nodes"].append(outs[aid]); node_macs[aid] = {mac}
     for nid, bl in BH_SEEN.items():
         for mac, st in bl.items():
             owner = mac_owner(mac, node_macs)
             if owner and owner != nid and owner not in bh_sta:
                 bh_sta[owner] = {"mac": mac, "node": nid, "band": "5G", "rssi": st.get("signal"),
                                  "phyDownMbps": st.get("tx", {}).get("mbps"), "phyUpMbps": st.get("rx", {}).get("mbps"),
-                                 "mcs": st.get("tx", {}).get("mcs"), "nss": st.get("tx", {}).get("nss"), "bw": st.get("tx", {}).get("bw")}
-    ctl = controller_view(cfg, cfgs, raw, snap, node_macs, outs, root)
+                                 "mcs": st.get("tx", {}).get("mcs"), "nss": st.get("tx", {}).get("nss"), "bw": st.get("tx", {}).get("bw"),
+                                 "downMbps": st.get("downMbps"), "upMbps": st.get("upMbps")}
+    arp_ok = set()     # IPs the gateway has a complete ARP entry for: the node is alive even if its SSH is closed
+    for line in (raw.get(root, {}).get("arp") or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[2] == "0x2":
+            arp_ok.add(f[0])
+    for nid, o in outs.items():
+        if nid != root and not o.get("online") and (nid in bh_sta or cfgs.get(nid, {}).get("ip") in arp_ok):
+            o.update(online=True, viaGateway=True, error=None)
     # per node: port -> nodes learned there; uplink port = where the root is learned
     portsets, uplink = {}, {}
     for nid, fdb in fdbs.items():
@@ -804,7 +891,17 @@ def resolve_topology(cfg, nodes, raw, snap):
                 ps.setdefault(port, set()).add(ow)
                 if ow == root and nid != root:
                     uplink[nid] = port
+    # bridge ports that carry an agent's Wi-Fi backhaul (its backhaul STA is learned there): never an Ethernet port
+    wifi_port = {}
+    for nid, fdb in fdbs.items():
+        for mac, port, local, age in fdb:
+            for ag, st in bh_sta.items():
+                if st.get("node") == nid and st.get("mac") == mac:
+                    wifi_port[(nid, port)] = ag
+
     def wired_port(nid, port):
+        if (nid, port) in wifi_port:
+            return False
         lan = cfgs.get(nid, {}).get("lanPorts")
         if lan:
             return port in lan
@@ -815,9 +912,19 @@ def resolve_topology(cfg, nodes, raw, snap):
             continue
         if o.get("viaController"):
             o["backhaul"] = dict(ctl.get(nid, (None, {}))[1] or {"type": "unknown"}, detectedBy="EasyMesh controller topology")
+            st = bh_sta.get(nid)
+            if st and o["backhaul"].get("type") in ("wifi", "unknown") and o["backhaul"].get("rssi") is None:
+                o["backhaul"].update(type="wifi", rssi=st.get("rssi"), seenBy=st["node"])   # as the parent's radio hears it
+                o["backhaul"].setdefault("phyRateMbps", st.get("phyDownMbps"))
+            if st and st.get("downMbps") is not None:       # the parent's counters for this link beat the controller's
+                o["backhaul"].update(downMbps=st["downMbps"], upMbps=st.get("upMbps"))
+            par = ctl.get(nid, (None,))[0]
+            if o["backhaul"].get("type") == "wifi" and o["backhaul"].get("rssi") is None and par:
+                o["backhaul"]["rssiNote"] = (f"Only {par}'s radio measures this link, and the hub cannot log in to {par}; "
+                                             "the gateway's mesh file gives the link rate but no RSSI")
             continue
-        want = cfgs[nid].get("backhaul", "auto")
-        conf_parent = cfgs[nid].get("parent", "auto")
+        want = cfgs.get(nid, {}).get("backhaul", "auto")
+        conf_parent = cfgs.get(nid, {}).get("parent", "auto")
         bh = o.get("backhaul") or {"type": "unknown"}
         parent, how = None, ""
         if want != "wired":
@@ -831,6 +938,8 @@ def resolve_topology(cfg, nodes, raw, snap):
                       "mac": st.get("mac"), "seenBy": st["node"]}
             elif parent and nid in bh_sta and bh.get("rssi") is None:
                 bh["rssi"] = bh_sta[nid].get("rssi")
+            if nid in bh_sta and bh.get("type") == "wifi" and bh_sta[nid].get("downMbps") is not None:
+                bh.setdefault("downMbps", bh_sta[nid]["downMbps"]); bh.setdefault("upMbps", bh_sta[nid].get("upMbps"))
         if not parent and want != "wifi":
             cands = [(p, port) for p, fdb in fdbs.items() if p != nid
                      for mac, port, local, age in fdb
@@ -840,6 +949,13 @@ def resolve_topology(cfg, nodes, raw, snap):
                 parent, port = _nearest(cands, portsets)
                 how = f"bridge table of {parent} ({port})"
                 bh = {"type": "wired", "linkMbps": 1000, "port": port}
+        if not parent and want != "wifi":   # learned behind another agent's Wi-Fi backhaul port: that agent is upstream
+            behind = [wifi_port[(p, port)] for p, fdb in fdbs.items() for mac, port, local, age in fdb
+                      if (p, port) in wifi_port and wifi_port[(p, port)] != nid and not local
+                      and mac_owner(mac, {nid: node_macs.get(nid, set())}) == nid]
+            if behind and nid not in ctl:
+                parent, how = behind[0], f"behind {behind[0]}'s Wi-Fi backhaul (bridge table)"
+                bh = {"type": "unknown"}
         if not parent and nid in ctl:
             parent, bh0 = ctl[nid]
             how = "EasyMesh controller topology"
@@ -872,9 +988,12 @@ def resolve_topology(cfg, nodes, raw, snap):
         snap["clients"].append({"mac": mac, "node": p, "medium": "ethernet", "port": port, "band": "LAN",
                                 "ip": snap.get("_ip", {}).get(mac, ipmap.get(mac, "")), "name": snap.get("_names", {}).get(mac, ""),
                                 "rssi": None, "behind": sorted(behind) if behind else None})
+    wired_rates(snap, outs, fdbs, wired_port, portsets)
     for c in snap["clients"]:
         c.setdefault("medium", "wifi")
     snap.pop("_ip", None); snap.pop("_names", None)
+    for o in outs.values():
+        o.pop("_ifRate", None)
     for nid, o in outs.items():   # every MAC known to belong to a node, so the hub never reports a node as a client
         o["macs"] = sorted(set(o.get("macs") or []) | node_macs.get(nid, set()))
     snap["topology"] = classify(snap["nodes"])
@@ -883,13 +1002,64 @@ def resolve_topology(cfg, nodes, raw, snap):
 BSS_MAP = {}  # bssid -> (node id, band), for the controller's meshlog
 
 
+NWA_METER = nwamesh.LinkMeter()
+
+
+def if_rate(o, port):
+    """(down, up) Mb/s through a bridge port. For a VLAN port (eth1.0) the parent device (eth1) is read too, since
+    some switch drivers count the traffic there only."""
+    r = o.get("_ifRate") or {}
+    c = [x for x in (r.get(port), r.get(port.split(".")[0]) if "." in port else None) if x]
+    return max(c, key=sum) if c else None
+
+
+def wired_rates(snap, outs, fdbs, wired_port, portsets):
+    """Traffic of wired clients from their bridge port's byte counters (a port with one client = that client's rate),
+    added to what the node serves. Agents seen only through the controller: their link traffic minus their children's."""
+    per_port = {}
+    for c in snap["clients"]:
+        if c.get("medium") == "ethernet" and c.get("port"):
+            per_port.setdefault((c["node"], c["port"]), []).append(c)
+    for nid, o in outs.items():
+        if not o.get("_ifRate"):
+            continue
+        ports = {port for _, port, local, _ in fdbs.get(nid, []) if not local and wired_port(nid, port)}
+        ports |= {port for (p, port) in per_port if p == nid}
+        dn = up = 0.0
+        for port in ports:
+            if portsets.get(nid, {}).get(port):       # another node is behind this port: its traffic is not served here
+                continue
+            r = if_rate(o, port)
+            if not r:
+                continue
+            dn, up = dn + r[0], up + r[1]
+            cs = per_port.get((nid, port), [])
+            for c in cs:
+                if len(cs) == 1:
+                    c["downMbps"], c["upMbps"] = round(r[0], 2), round(r[1], 2)
+                else:
+                    c["portDownMbps"], c["portUpMbps"], c["portShared"] = round(r[0], 2), round(r[1], 2), len(cs)
+        if o.get("servedDownMbps") is not None or dn or up:
+            o["servedDownMbps"] = round((o.get("servedDownMbps") or 0) + dn, 2)
+            o["servedUpMbps"] = round((o.get("servedUpMbps") or 0) + up, 2)
+    for nid, o in outs.items():
+        bh = o.get("backhaul") or {}
+        if o.get("viaController") and bh.get("downMbps") is not None:
+            kids = [k.get("backhaul") or {} for k in outs.values() if k.get("parent") == nid]
+            o["servedDownMbps"] = round(max(0.0, bh["downMbps"] - sum(k.get("downMbps") or 0 for k in kids)), 2)
+            o["servedUpMbps"] = round(max(0.0, (bh.get("upMbps") or 0) - sum(k.get("upMbps") or 0 for k in kids)), 2)
+            o["servedFrom"] = "backhaul counters"
+
+
 def build_iw(n, node, s, snap, out, ipmap, names, dt):
+    BH_SEEN[n["id"]] = {}
     dev = parse_iw_dev(s.get("iwdev", ""))
-    bands = {ifc: band for band, ifc in n.get("radios", {}).items()}
+    aps = iw_aps(n, dev)
+    bands = {ifc: band for band, ifc in aps}
     for ifc, d in dev.items():
         if d.get("addr"):
-            BSS_MAP[d["addr"]] = (n["id"], bands.get(ifc) or ("backhaul" if ifc in n.get("backhaulBss", []) else ""))
-    for band, ifc in n.get("radios", {}).items():
+            BSS_MAP[d["addr"]] = (n["id"], bands.get(ifc) or band_of(d.get("freq")) or ("backhaul" if ifc in n.get("backhaulBss", []) else ""))
+    for band, ifc in aps:
         d = dev.get(ifc, {})
         sv = parse_iw_survey(s.get("survey_" + ifc, ""), d.get("freq"))
         util = None
@@ -901,10 +1071,23 @@ def build_iw(n, node, s, snap, out, ipmap, names, dt):
                 util = 100 * sv["busy"] / sv["active"]
             node.prev_survey[ifc] = sv
         stas = parse_iw_stations(s.get("sta_" + ifc, ""))
-        out["radios"].append({"band": band, "ifname": ifc, "ssid": d.get("ssid"), "channel": d.get("channel"),
-                              "bw": d.get("width"), "txPowerDbm": d.get("txpower"), "noise": sv.get("noise"),
-                              "utilPct": round(util) if util is not None else None, "clients": len(stas)})
-        if d.get("width"):
+        if dev.get(ifc, {}).get("type") == "AP/VLAN":      # 4-address link = an agent's backhaul STA, not a client
+            for mac, st in stas.items():                  # traffic over that link, from the station's byte counters
+                prev = node.prev_sta.get(mac)
+                if prev and dt and "tx bytes" in st and "tx bytes" in prev:
+                    st["downMbps"] = round(max(0, st["tx bytes"] - prev["tx bytes"]) * 8 / dt / 1e6, 2)
+                    st["upMbps"] = round(max(0, st.get("rx bytes", 0) - prev.get("rx bytes", 0)) * 8 / dt / 1e6, 2)
+                node.prev_sta[mac] = st
+            BH_SEEN.setdefault(n["id"], {}).update(stas)
+            continue
+        same = next((r for r in out["radios"] if r["band"] == band), None)
+        if same:                           # another SSID (guest, backhaul) on a radio already listed: count its clients there
+            same["clients"] += len(stas)
+        else:
+            out["radios"].append({"band": band, "ifname": ifc, "ssid": d.get("ssid"), "channel": d.get("channel"),
+                                  "bw": d.get("width"), "txPowerDbm": d.get("txpower"), "noise": sv.get("noise"),
+                                  "utilPct": round(util) if util is not None else None, "clients": len(stas)})
+        if d.get("width") and not same:
             key = "fronthaulPhyMbps" if band == "5G" else "fronthaul24PhyMbps"
             out[key] = n.get(key) or PHY_2X2.get(d["width"], 1201)
         for mac, st in stas.items():
@@ -926,7 +1109,6 @@ def build_iw(n, node, s, snap, out, ipmap, names, dt):
                 "retryPct": round(100 * st["tx retries"] / pk, 1) if pk and "tx retries" in st else None,
                 "txFailed": st.get("tx failed"), "txPackets": pk or None,
                 "connectedS": st.get("connected"), "inactiveMs": st.get("inactive time")})
-    BH_SEEN[n["id"]] = {}
     for ifc in n.get("backhaulBss", []):
         for mac, st in parse_iw_stations(s.get("sta_" + ifc, "")).items():
             BH_SEEN[n["id"]][mac] = st
@@ -953,7 +1135,7 @@ def main():
         import paramiko  # noqa: F401
     except ImportError:
         sys.exit("paramiko is missing: run  pip install paramiko")
-    cfg = json.loads(pathlib.Path(a.config).read_text())
+    cfg = normalize_cfg(json.loads(pathlib.Path(a.config).read_text()))
     nodes = [Node(n) for n in cfg["nodes"]]
     outp = pathlib.Path(cfg.get("output", "snapshot.json"))
     print(f"Collecting from {len(nodes)} nodes every {cfg.get('interval', 5)} s -> {outp.resolve()}")

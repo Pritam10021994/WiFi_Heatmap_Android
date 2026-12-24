@@ -36,12 +36,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import mesh_collector as mc  # noqa: E402
-import rtkmap  # noqa: E402
+import rtkmap
+import nwamesh  # noqa: E402
 
 ZONES = {"good": -60, "moderate": -70, "poor": -80}
 FAILURES = {"AP_STEER", "BAND_STEER", "CLIENT_LEAVE", "TOPOLOGY_CHANGE", "BACKHAUL_CHANGE", "NODE_DOWN",
             "WIFI_DISCONNECT", "GATEWAY_PING_FAIL", "INTERNET_PING_FAIL", "VIDEO_STALL", "STEER_REJECTED", "CLIENT_TIMEOUT",
-            "AGENT_TIMEOUT"}
+            "AGENT_TIMEOUT", "BACKHAUL_DROP"}
 LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Client joined", "CLIENT_LEAVE": "Wi-Fi client left",
           "WIRED_JOIN": "Ethernet client joined", "WIRED_LEAVE": "Ethernet client left", "TOPOLOGY_CHANGE": "Topology change",
           "BACKHAUL_CHANGE": "Backhaul change", "NODE_DOWN": "Node unreachable", "NODE_UP": "Node back",
@@ -49,14 +50,16 @@ LABELS = {"AP_STEER": "AP steer", "BAND_STEER": "Band steer", "CLIENT_JOIN": "Cl
           "INTERNET_PING_FAIL": "Internet ping failure", "VIDEO_STALL": "Video buffering", "ROAM": "Roam (same unit)",
           "THROUGHPUT": "Throughput test", "MARK": "Mark", "CHANNEL_CHANGE": "Channel change",
           "STEER_REQUEST": "Steering request (BTM accepted)", "STEER_REJECTED": "Steering request rejected", "CLIENT_TIMEOUT": "Client timed out",
-          "AGENT_TIMEOUT": "Agent timed out on the controller"}
+          "AGENT_TIMEOUT": "Agent timed out on the controller", "BACKHAUL_DROP": "Agent backhaul dropped",
+          "BACKHAUL_UP": "Agent backhaul connected", "CLIENT_DISASSOC": "Client disassociated"}
 # read-only commands run on every online node when a failure event is captured (override with "eventCmds" in lab.json)
 EVENT_CMDS = {
     "iw": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400", "iw dev",
            "for i in $(iw dev | awk '/Interface/{print $2}'); do echo \"== $i\"; iw dev $i station dump; done",
            "bridge fdb show 2>/dev/null || brctl showmacs br0", "cat /proc/net/arp",
            "tail -n 200 /tmp/log/meshlog 2>/dev/null", "cat /tmp/topology_json /tmp/airtel_mesh_topology /tmp/map_status 2>/dev/null",
-           "f=$(find /tmp /var -name easymesh_log.txt 2>/dev/null | head -n 1); [ -n \"$f\" ] && tail -n 300 \"$f\""],
+           "f=$(find /tmp /var -name easymesh_log.txt 2>/dev/null | head -n 1); [ -n \"$f\" ] && tail -n 300 \"$f\"",
+           "cat /tmp/mesh_nwa_info.json 2>/dev/null; tail -n 200 /tmp/ussawifievent.log 2>/dev/null; tail -n 150 /tmp/ai_controller.log 2>/dev/null"],
     "mtk": ["date", "uptime", "dmesg | tail -n 400", "logread 2>/dev/null | tail -n 400",
             "cat /proc/net/arp", "brctl showmacs br0 2>/dev/null || bridge fdb show",
             "cat ~/client_db.txt /client_db.txt /tmp/client_db.txt 2>/dev/null | tail -n 200"],
@@ -104,6 +107,7 @@ class Hub:
         self.pool = cf.ThreadPoolExecutor(max_workers=8)
         self.sim = Sim(cfg) if demo else None
         self.meshlog = rtkmap.MeshlogTracker(self.started)
+        self.ussa = nwamesh.UssaTracker()
         self.ctl_steer = {}         # client mac -> time of the last steer the controller logged
 
     # ------------------------------------------------------------------ collection
@@ -117,6 +121,8 @@ class Hub:
             root = next((n.cfg["id"] for n in self.nodes if mc.is_root(n.cfg)), None)
             if root and self.raw.get(root, {}).get("meshlog"):
                 self.controller_events(self.raw[root]["meshlog"], snap)   # first, so poll diffs don't double-report steers
+            if root and self.raw.get(root, {}).get("ussalog"):
+                self.ussa_events(self.raw[root]["ussalog"], snap)
         self.ingest(snap)
 
     def controller_events(self, text, snap):
@@ -138,6 +144,23 @@ class Hub:
                 self.ctl_steer[e["mac"]] = e["t"]
             self.add(e["type"], source="controller", t=e["t"], client=names.get(e["mac"]) or e["mac"], mac=e["mac"],
                      frm=e.get("frm", ""), to=e.get("to", ""), note=e.get("note", ""))
+
+    def ussa_events(self, text, snap):
+        """Second gateway's Wi-Fi event log: backhaul drops of agents (with reason code), client disassociations, channel changes."""
+        node_macs = {o["id"]: set(o.get("macs") or []) for o in snap["nodes"]}
+        root = next((o["id"] for o in snap["nodes"] if o["role"] == "controller"), "")
+        names = {c["mac"]: c.get("name") or "" for c in snap["clients"]}
+        for e in self.ussa.feed(text, now_ms()):
+            if e["kind"] == "channel":
+                self.add("CHANNEL_CHANGE", source="gateway", t=e["t"], node=root, frm=e["frm"], to=e["to"], note=e["note"])
+                continue
+            agent = mc.mac_owner(e["mac"], node_macs)
+            if agent and agent != root:
+                self.add("BACKHAUL_DROP" if e["kind"] == "disassoc" else "BACKHAUL_UP", source="gateway", t=e["t"], node=agent,
+                         mac=e["mac"], note=f"{agent}: {e['note']}")
+            elif e["kind"] == "disassoc":
+                self.add("CLIENT_DISASSOC", source="gateway", t=e["t"], node=root, mac=e["mac"],
+                         client=names.get(e["mac"]) or e["mac"], note=e["note"])
 
     def loop(self):
         while True:
@@ -396,7 +419,7 @@ class Sim:
             par, typ = links[nid]
             bh = {"type": typ, "detectedBy": "simulated"}
             if typ == "wifi":
-                bh.update(band="5G", rssi=-55 - 6 * i + self.r.randint(-3, 3), phyRateMbps=1201, mcs=9, nss=2, bw=80)
+                bh.update(band="5G", rssi=-55 - 6 * i + self.r.randint(-3, 3), phyRateMbps=1201, mcs=9, nss=2, bw=80, downMbps=round(self.r.uniform(5, 150), 1), upMbps=round(self.r.uniform(1, 20), 1))
             else:
                 bh.update(linkMbps=1000, port="eth1")
             nodes.append({"id": nid, "ip": f"192.168.1.{i + 2}", "role": "agent", "parent": par, "online": not (self.k % 37 == 0 and nid == "M2"),
@@ -413,7 +436,8 @@ class Sim:
             out.append(dict(c, ip="192.168.1.%d" % (100 + self.clients.index(c)), medium="wifi", phyDownMbps=self.r.choice([287, 576, 864, 1201]),
                             phyUpMbps=self.r.choice([144, 288, 576]), std="11ax", channel=44 if c["band"] == "5G" else 1))
         for w in self.wired:
-            out.append(dict(w, medium="ethernet", band="LAN", ip="192.168.1.%d" % (60 + self.wired.index(w)), rssi=None, port="lan2"))
+            out.append(dict(w, medium="ethernet", band="LAN", ip="192.168.1.%d" % (60 + self.wired.index(w)), rssi=None, port="lan2",
+                            downMbps=round(self.r.uniform(1, 40), 1), upMbps=round(self.r.uniform(0.2, 5), 1)))
         snap = {"source": "demo", "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(), "nodes": nodes, "clients": out}
         snap["topology"] = mc.classify(nodes)
         return snap
@@ -634,6 +658,64 @@ def test_login(cfg, which):
     return 0 if ok else 1
 
 
+# read-only commands that show what a new gateway / AP offers, so it can be added to the hub (--discover)
+DISCOVER = [
+    ("system", "id; uname -a; cat /etc/os-release /etc/openwrt_release 2>/dev/null | head -n 12; cat /proc/uptime; busybox 2>&1 | head -n 1"),
+    ("iw dev", "iw dev"),
+    ("station + survey per interface", "for i in $(iw dev | sed -n 's/^[[:space:]]*Interface //p'); do echo \"== $i\"; "
+                                       "iw dev $i info; iw dev $i station dump | head -n 80; iw dev $i survey dump | head -n 40; done"),
+    ("other Wi-Fi tools", "for t in iwpriv wl hostapd_cli wpa_cli iwconfig mapd_cli ubus 1905_cli; do command -v $t; done"),
+    ("hostapd sockets", "ls /var/run/hostapd* /tmp/run/hostapd* 2>/dev/null"),
+    ("interfaces", "ls /sys/class/net; for i in /sys/class/net/*; do echo ${i##*/} $(cat $i/address 2>/dev/null); done"),
+    ("bridge", "brctl show 2>/dev/null; bridge link 2>/dev/null | head -n 30; bridge fdb show 2>/dev/null | head -n 60"),
+    ("arp + leases", "cat /proc/net/arp; ls -l /tmp/*.leases /var/*.leases /tmp/dhcp* /var/lib/misc 2>/dev/null"),
+    ("mesh / steering processes", "ps w 2>/dev/null | grep -i -E 'mesh|map|1905|wfa|steer|son|hostapd|wifi|wlan' | grep -v grep || "
+                                  "ps | grep -i -E 'mesh|map|1905|wfa|steer|son|hostapd|wifi|wlan' | grep -v grep"),
+    ("mesh files", "ls /tmp /tmp/log /var/log /var/run 2>/dev/null; find /tmp /var /etc /configs -maxdepth 4 "
+                   "\\( -iname '*mesh*' -o -iname '*1905*' -o -iname '*map*' -o -iname '*topolog*' -o -iname '*steer*' \\) 2>/dev/null | head -n 80"),
+    ("ubus", "ubus list 2>/dev/null | head -n 100"),
+    ("mesh / steering file contents", "for f in $(find /tmp /var /etc /configs -maxdepth 4 -type f \\( -iname '*mesh*' -o -iname '*1905*' "
+     "-o -iname 'map_*' -o -iname '*topo*' -o -iname '*steer*' -o -iname '*BH*' \\) -size -300k 2>/dev/null | grep -v -E '\\.(odl|pcd|so|ko)$' | head -n 30) "
+     "/tmp/connected_cache.txt /tmp/lanside_cache.txt /tmp/wifi_cache.txt /tmp/udhcpd_client_info /tmp/radio_access.json; "
+     "do [ -f $f ] && { echo \"== $f\"; head -c 6000 $f; echo; }; done"),
+    ("mesh / steering logs (last lines)", "for f in /tmp/nwa_events.log /tmp/ai_controller.log /tmp/ai-agent.log /tmp/ussawifievent.log "
+     "/tmp/localrrm_controller_startup.log /tmp/log/meshlog /tmp/meshlog; do [ -f $f ] && { echo \"== $f\"; tail -n 120 $f; }; done"),
+    ("mesh ubus methods (list only)", "for o in $(ubus list 2>/dev/null | grep -i -E 'map|mesh|lanhost|wireless|iwinfo|hostapd\\.'); do ubus -v list $o; done"),
+    ("bridge macs", "brctl showmacs br-lan 2>/dev/null | head -n 60; brctl showmacs br0 2>/dev/null | head -n 60; "
+     "for p in /sys/class/net/*/brif/*; do echo ${p##*/} $(cat $p/port_no 2>/dev/null); done"),
+]
+# keys whose values are masked in discover_<id>.txt (Wi-Fi / backhaul credentials can sit in mesh files)
+SECRET_RX = re.compile(r'(?i)("?[\w.-]*(?:psk|passphrase|passwd|password|secret|key|credential)[\w.-]*"?\s*[:=]\s*"?)([^",\s}]+)')
+
+
+def discover(cfg, which):
+    n = next((x for x in cfg["nodes"] if x["id"] == which), None)
+    if not n:
+        print(f"No node '{which}' in lab.json; ids: {', '.join(x['id'] for x in cfg['nodes'])}"); return 1
+    node, path = mc.Node(n), pathlib.Path(f"discover_{which}.txt")
+    out = [f"### {which} {n['ip']}  {time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    try:
+        for title, cmd in DISCOVER:
+            print("...", title)
+            try:
+                out += [f"\n===== {title}\n$ {cmd}", node.run(cmd, timeout=40).strip()]
+            except Exception as e:
+                out += [f"\n===== {title}: FAILED {type(e).__name__}: {e}"]
+                if title == "system":       # could not log in at all: --test-login shows why
+                    print(f"Login failed: {type(e).__name__}: {e}. Run  python mesh_hub.py --test-login {which}")
+                    break
+    finally:
+        node.close()
+    text = "\n".join(out) + "\n"
+    pw = [str(n.get("password") or ""), str((n.get("shell") or {}).get("password") or "")]
+    for p in filter(None, pw):
+        text = text.replace(p, "****")
+    text = SECRET_RX.sub(lambda m: m.group(1) + "****", text)
+    path.write_text(text, encoding="utf-8")
+    print(f"Saved {path.resolve()} - send this file to add the device to the hub.")
+    return 0
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):  # Windows consoles (cp1252) cannot print → or emoji
         try:
@@ -648,6 +730,8 @@ def main():
     ap.add_argument("--logs", default="mesh_logs", help="folder for sessions, events and logs")
     ap.add_argument("--test-login", nargs="?", const="all", metavar="NODE_ID",
                     help="log in to each node (or one), show the login steps and a few read-only commands, then exit")
+    ap.add_argument("--discover", metavar="NODE_ID",
+                    help="run read-only checks on one node (interfaces, stations, mesh processes and files) and save discover_<ID>.txt")
     ap.add_argument("--find-agents", action="store_true", help="list the LAN hosts the ONT knows and which of them answer SSH, then exit")
     a = ap.parse_args()
     if a.init:
@@ -668,11 +752,13 @@ def main():
         except ImportError:
             if not mc.find_plink():
                 sys.exit('paramiko is missing: run  pip install "paramiko<4"   (or install PuTTY for plink)')
-        cfg = json.loads(pathlib.Path(a.config).read_text())
+        cfg = mc.normalize_cfg(json.loads(pathlib.Path(a.config).read_text()))
     if a.find_agents:
         return find_agents(cfg)
     if a.test_login:
         return test_login(cfg, a.test_login)
+    if a.discover:
+        return discover(cfg, a.discover)
     rtkmap.SCALE["mode"] = cfg.get("controllerRssi", "offset110")
     hub = Hub(cfg, a.logs, demo=a.demo)
     Handler.hub = hub

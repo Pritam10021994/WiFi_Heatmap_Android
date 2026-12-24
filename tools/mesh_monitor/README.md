@@ -71,6 +71,51 @@ The MAC that the ONT's ARP / DHCP table holds for an agent's lab.json IP (its ho
 The controller gives agents no IP (`"UNKNOWN"`), so tell the hub which agent is which by MAC: `"mac": "30:bd:13:69:1b:98"` on M1 in lab.json.
 `--find-agents` prints each agent's MAC, model and serial number (the serial is on the AP's label).
 
+## Adding another gateway or AP (other vendors)
+
+Any node whose Wi-Fi driver answers `iw` (mac80211 / nl80211) works with `"driver": "iw"` and `"radios": "auto"`:
+the hub then reads every interface `iw dev` lists as `type AP`, works out 2.4 / 5 / 6 GHz from the channel, and merges
+extra SSIDs (guest, backhaul) of one radio into that radio. No interface names are needed.
+
+The CLI-to-shell step is set per node. Two lab gateways so far:
+
+| Gateway | After SSH login (`admin`) | `"shell"` in lab.json |
+|---|---|---|
+| Zyxel (prompt `>`) | `sh`, then `Password:` | `{"enter": "sh", "password": "<L2 password>"}` |
+| Quagga CLI (prompt `AONT#`) | `shell`, then `Password2:` | `{"enter": "shell", "password": "<shell password>"}` |
+
+```json
+{"id": "ONT", "ip": "192.168.1.1", "user": "admin", "password": "<admin password>",
+ "shell": {"enter": "shell", "password": "<shell password>"},
+ "driver": "iw", "radios": "auto", "rtkmap": false, "leases": true}
+```
+
+What the hub reads on the second gateway (checked with its `--discover` output, 2026-12-21: OpenWrt 21.02, `iw` 5.19):
+2.4 GHz `wlan0-0`, 5 GHz `wlan1-0` plus hidden backhaul BSSs `wlan1-4` / `wlan1-5`. An agent on Wi-Fi backhaul appears as a
+4-address station on an `AP/VLAN` interface (`wlan1-5.sta2`); the hub treats every station on an `AP/VLAN` interface as a mesh agent,
+never as a client, and draws it as `Agent-XXXX` when its MAC is not in lab.json. The gateway's virtual MACs
+(`92:` / `a2:` / `a6:f0:4c:43:a2:8x` next to `90:f0:4c:43:a2:80`) are matched to their unit even though the first byte differs.
+An agent whose SSH is closed but that has a complete ARP entry on the gateway, or a backhaul link, is shown as online.
+
+Its mesh controller writes `/tmp/mesh_nwa_info.json` (read by `nwamesh.py`, on by default for an `iw` root, `"nwa": false` turns it off):
+every agent with IP, serial, model, online state, its `next-hop` (the parent unit; a router id is the unit's MAC as a little-endian
+number) and the active link's medium (`wifi-5` / `wifi-24` / Ethernet) and data rate, plus Wi-Fi and Ethernet clients per agent.
+That gives the real tree even when the agents' SSH is closed. Without the file, agents learned in the gateway's bridge table on the
+port that carries another agent's Wi-Fi backhaul are drawn behind that agent. `/tmp/ussawifievent.log` adds events:
+**Agent backhaul dropped** (failure, with the 802.11 reason code), **Agent backhaul connected**, **Client disassociated** (reason code)
+and **Channel change**. That log's clock is not the gateway's local time, so its lines are timed when the hub first sees them.
+
+`"rtkmap": false` because only the Zyxel has the Realtek EasyMesh controller files; agents behind another gateway are still found
+from their backhaul station on the gateway's radios and from the bridge tables, when their MACs are in lab.json.
+
+Agents that accept TCP port 22 but close it at once (paramiko: *Error reading SSH protocol banner*) are reported once on the console
+and on the map; put `"ssh": false` on them in lab.json to stop trying. They are still drawn from the gateway's mesh controller data,
+bridge table and ARP table.
+
+To see what a new device offers, run `python mesh_hub.py --discover ONT`. It runs read-only commands (interfaces, `iw` station and
+survey dumps, other Wi-Fi tools, bridge, ARP and leases, mesh / steering processes and files, `ubus list`) and saves
+`discover_ONT.txt` with the passwords masked. Send that file to have the device's controller or driver added.
+
 ## How the topology is detected
 
 | Link | Evidence |
@@ -78,6 +123,17 @@ The controller gives agents no IP (`"UNKNOWN"`), so tell the hub which agent is 
 | Wi-Fi backhaul | the agent's `apcli` link (MediaTek MacTable) points at its uplink's MAC, or the agent's backhaul STA is seen on another node's radio or backhaul BSS (`wlan0-vap2` on the ONT) |
 | Ethernet backhaul | the agent's MACs are learned in another node's bridge table on an Ethernet port. The nearest such node (no other candidate on that port) is the parent, which separates Daisy from Star |
 | Ethernet clients | non-node MACs learned on Ethernet ports (not Wi-Fi clients, not multicast, aged < 120 s), placed on the nearest node |
+
+### Traffic (Mb/s now)
+
+| Where | From |
+|---|---|
+| Wi-Fi client | the station's byte counters (`iw station dump`), where the driver gives them |
+| Ethernet client | its bridge port's byte counters (`/proc/net/dev`, e.g. `eth1.0`, or `eth1` when only the parent counts). A port with one client is that client's rate; a shared port shows the port total. Not available for clients of an agent without SSH |
+| Wi-Fi backhaul link | the gateway's station counters for the agent's backhaul STA; deeper links from the controller's `total-bytes-rx/tx` in `mesh_nwa_info.json` |
+| Node "↓ Mb/s" | its AP radios plus its Ethernet client ports (not the backhaul to other agents). An agent without SSH: its link minus its child agents' links |
+
+If a port shows 0 while a client streams, the switch or NAT offload is forwarding that traffic in hardware without passing the Linux counters.
 
 MACs of one unit are matched by adjacency (bytes 2–5 equal, last byte within 16, locally-administered bit ignored), the same way the app groups radios.
 The shape is **Star** (all agents on the ONT), **Daisy** (a chain) or **Hybrid**, with **E** (all Ethernet), **W** (all Wi-Fi) or **X** (mixed) backhaul,
