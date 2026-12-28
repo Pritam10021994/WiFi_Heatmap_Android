@@ -23,7 +23,7 @@ so they saw a disconnect although Wi-Fi was up.
 | 4 Boot-up | Hidden BSSID = "ONT power loss" → extra power cut / aborted iteration |
 | 5 Steering | "Wi-Fi lost" and "Reconnected" events, drops during the call → FAIL |
 | 6 Mesh monitor | "Wi-Fi disconnected" failure with a log folder → FAIL |
-| 7 Security (PR #4) | Same weakness, **still open**: see Test 7 |
+| 7 Security | A wrong password that did connect could be reported as rejected |
 
 **What Android still limits.** With the screen off, Android 14 source stops refreshing RSSI and link speed. Tests 5 and 6 now note how long the
 screen was off, and the CSV has *AP hidden by Android* and *Screen on* columns. Ping, steer and disconnect results do not depend on RSSI.
@@ -46,7 +46,7 @@ If *Location* is switched off on the phone, the AP name stays hidden whatever th
 | # | Finding | Impact | Status |
 |---|---|---|---|
 | 3.1 | An iteration passes when only **1** ping is answered (4 of 5 lost = PASS with a warning). | High | Open – needs an agreed loss limit |
-| 3.2 | Wrong password shown as "association rejected"; WAN down shown as an IPv6 problem. | High | Fixed in PR #3 (not merged) |
+| 3.2 | Wrong password shown as "association rejected"; WAN down shown as an IPv6 problem. | High | Fixed in PR #3 |
 | 3.3 | If Android has not published the Wi-Fi network after 8 s, or refuses the ICMP socket, the ping is not tied to Wi-Fi and can go over mobile data → false PASS. | High | Open – until then, switch mobile data OFF |
 | 3.4 | State is polled every 100 ms: times have about ±0.1 s error and very short states can be missed. | Low | Open |
 | 3.5 | With the screen off phones scan less, so auto-connect can look slower than it is. The screen now stays on while the test screen is open. | Medium | Fixed |
@@ -84,13 +84,13 @@ If *Location* is switched off on the phone, the AP name stays hidden whatever th
 | 6.4 | All samples and probes stay in memory and the full list is copied every 2 s. A 24 h run keeps over 400,000 records: slow app and slow report, or a crash on small phones. | Medium | Open – write to disk during the run |
 | 6.5 | Time with a hidden AP name was counted for a nameless unit, and could give a false "sticky client" remark. | Low | Fixed |
 
-## Test 7 – Wi-Fi security (only in PR #4)
+## Test 7 – Wi-Fi security
 
 | # | Finding | Impact | Status |
 |---|---|---|---|
-| 7.1 | "Connected" needs the network ID and SSID. In the background both are hidden, so a **wrong password that did connect would be reported as rejected**, and the control would fail. | High | Open – use `LinkState` and the test service when PR #4 is updated |
+| 7.1 | "Connected" needs the network ID and SSID. In the background both are hidden, so a **wrong password that did connect would be reported as rejected**, and the control would fail. | High | Fixed – uses `LinkState` and the test service |
 | 7.2 | The test network is WPA2-PSK only, so the control fails on a WPA3-only SSID. | High | Open |
-| 7.3 | Start and end time are both written at the end of the run. | Low | Open |
+| 7.3 | Start and end time are both written at the end of the run. | Low | Fixed |
 
 ## Suggested order
 
@@ -98,7 +98,6 @@ If *Location* is switched off on the phone, the AP name stays hidden whatever th
 2. Agree a ping-loss limit for PASS (3.1, 4.5).
 3. Separate the ping timeout from the interval and follow gateway changes (5.1, 5.2, 6.2).
 4. Confirm power loss and SSID in Test 4 (4.2, 4.3).
-5. Bring Test 7 up to the same rule before PR #4 is merged (7.1).
 
 ## How to check the fix on a phone
 
