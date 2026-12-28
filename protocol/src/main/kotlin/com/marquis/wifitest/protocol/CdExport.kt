@@ -63,7 +63,7 @@ object CdExport {
         kv("Tester", run.tester); kv("Source", run.source); kv("Config", run.config.describe())
         kv("Android device", "${run.deviceModel} · Android ${run.android} · ${run.firmware}")
         kv("ONT model", run.ont.model); kv("ONT firmware", run.ont.firmware); kv("ONT serial", run.ont.serial)
-        val e = run.iterations.events()
+        val e = run.iterations.events(run.config.maxPingLossPct)
         kv("Iterations performed", e.iterations)
         kv("Wi-Fi auto-connect pass/fail", e.connect.text())
         kv("IPv4 address pass/fail", e.ipv4.text())
@@ -100,7 +100,7 @@ object CdExport {
     /** Payload for apps-script/Code.gs action "sync_cd". */
     fun sheetPayload(run: CdRun, apiKey: String, pdf: ByteArray? = null, logText: String? = null): JsonObject {
         val s = run.summary()
-        val e = run.iterations.events()
+        val e = run.iterations.events(run.config.maxPingLossPct)
         val b = run.baseline
         return buildJsonObject {
             put("action", "sync_cd")

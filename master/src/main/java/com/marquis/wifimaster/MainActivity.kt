@@ -393,6 +393,8 @@ private fun TimersTab(hub: MasterHub) {
         item { Num("Iterations (0 = until stopped)", cfg.iterations) { set(cfg.copy(iterations = it)) } }
         item { Num("Gap between iterations (s)", cfg.gapSeconds) { set(cfg.copy(gapSeconds = it)) } }
         item { Num("Auto-connect timeout (s)", cfg.connectTimeoutSec) { set(cfg.copy(connectTimeoutSec = it)) } }
+        item { Num("Max ping loss for PASS (%)", cfg.maxPingLossPct) { set(cfg.copy(maxPingLossPct = it.coerceIn(0, 99))) } }
+        item { Num("Stop after failures in a row (0 = off)", cfg.stopAfterFails) { set(cfg.copy(stopAfterFails = it)) } }
         item { Num("IPv4/IPv6 timeout (s)", cfg.ipTimeoutSec) { set(cfg.copy(ipTimeoutSec = it)) } }
         item { Num("Wait after IPv4/IPv6 obtained, before ping (s)", cfg.prePingDelaySec) { set(cfg.copy(prePingDelaySec = it)) } }
         item { Num("Gap between IPv4 and IPv6 ping (s)", cfg.pingGapSec) { set(cfg.copy(pingGapSec = it)) } }

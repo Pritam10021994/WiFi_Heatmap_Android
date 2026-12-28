@@ -162,6 +162,7 @@ fun UxScreen(vm: AppViewModel, onBack: () -> Unit) {
         LazyColumn(Modifier.padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (live.running) item { LiveCard(live, onMark = { eng.mark() }, onStop = { eng.stop("Stopped in the app") }, onCall = { launchCallApp() }) }
 
+            if (!live.running) item { PreflightCard(com.marquis.wifitest.protocol.Preflight.STEERING) }
             // ------------------------------------------------------------ STEP 1 – case
             item {
                 SectionCard(title = "STEP 1 · TEST CASE (ONT_MESH_1 – 12)") {

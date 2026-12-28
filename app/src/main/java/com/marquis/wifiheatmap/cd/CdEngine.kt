@@ -203,6 +203,10 @@ class CdEngine(
                     stopReason = "Stopped: Android refused the Wi-Fi toggle"
                     break
                 }
+                if (cfg.stopAfterFails > 0 && run.iterations.takeLastWhile { !it.passed }.size >= cfg.stopAfterFails) {
+                    stopReason = "Stopped after ${cfg.stopAfterFails} failures in a row – check the ONT now, it is still in the failed state"
+                    break
+                }
                 i++
                 if (cfg.iterations == 0 || i <= cfg.iterations) {
                     setPhase("Gap before next iteration", System.currentTimeMillis() + cfg.gapSeconds * 1000L)
@@ -423,7 +427,7 @@ class CdEngine(
         // ---------------- Step 5: ping IPv4 then IPv6, bound to the Wi-Fi network
         if (link.network == null && (v4At != null || v6At != null)) {
             setPhase("Waiting for Android to bring up the Wi-Fi network")
-            if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not bound to Wi-Fi"
+            if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not sent, to keep it off mobile data"
         }
         val ipNet = link.network
         var netLost = false
@@ -466,13 +470,13 @@ class CdEngine(
             v4Route = link.hasDefaultRoute(false)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv4Target, false, ipNet, cfg)
+                Pinger.ping(cfg.ipv4Target, false, ipNet, cfg, link.isDefaultNetwork())
             }
             watchNet()
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(false), "IPv4", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping4 = p.copy(reason = r)
             tl.add("Ping IPv4 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
-            if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING4; reason = r }
+            if (!p.within(cfg.maxPingLossPct) && stage == CdStage.NONE) { stage = CdStage.PING4; reason = if (p.received > 0) "$r – limit is ${cfg.maxPingLossPct}%" else r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
         if (v6At != null && cfg.pingV6) {
@@ -486,13 +490,13 @@ class CdEngine(
             v6Route = link.hasDefaultRoute(true)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv6Target, true, ipNet, cfg)
+                Pinger.ping(cfg.ipv6Target, true, ipNet, cfg, link.isDefaultNetwork())
             }
             watchNet()
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(true), "IPv6", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping6 = p.copy(reason = r)
             tl.add("Ping IPv6 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
-            if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING6; reason = r }
+            if (!p.within(cfg.maxPingLossPct) && stage == CdStage.NONE) { stage = CdStage.PING6; reason = if (p.received > 0) "$r – limit is ${cfg.maxPingLossPct}%" else r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
         watchNet()

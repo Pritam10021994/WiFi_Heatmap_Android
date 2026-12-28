@@ -24,10 +24,11 @@ data class BootConfig(
     val pingCount: Int = 10,
     val pingIntervalMs: Int = 1000,
     val pingTimeoutMs: Int = 1000,
+    val maxPingLossPct: Int = 20,        // more loss than this = FAIL
     val waitDownTimeoutSec: Int = 0,     // 0 = wait for the power script forever
 ) {
     fun text() = "$iterations boot-ups · boot timeout $bootTimeoutSec s · settle $settleSec s · ping $pingCount × v4 $ipv4Target + v6 $ipv6Target, " +
-        "gap $pingIntervalMs ms, timeout $pingTimeoutMs ms" + if (ipv6Optional) " · IPv6 optional" else ""
+        "gap $pingIntervalMs ms, timeout $pingTimeoutMs ms, loss ≤ $maxPingLossPct %" + if (ipv6Optional) " · IPv6 optional" else ""
 }
 
 @Serializable
@@ -120,8 +121,8 @@ object Boot {
             k["IPV6"] = if (r.upAt == 0L) "NR" else if (r.v6At > 0) "PASS" else if (cfg.ipv6Optional) "WARN" else "FAIL"
             k["INET4"] = if (r.v4At == 0L) "NR" else if (r.inet4At > 0) "PASS" else "FAIL"
             k["INET6"] = if (r.v6At == 0L) "NR" else if (r.inet6At > 0) "PASS" else if (cfg.ipv6Optional) "WARN" else "FAIL"
-            k["PING4"] = if (r.ping4 == null) "NR" else if (r.ping4.received > 0) "PASS" else "FAIL"
-            k["PING6"] = if (r.ping6 == null) "NR" else if (r.ping6.received > 0) "PASS" else if (cfg.ipv6Optional) "WARN" else "FAIL"
+            k["PING4"] = if (r.ping4 == null) "NR" else if (r.ping4.within(cfg.maxPingLossPct)) "PASS" else "FAIL"
+            k["PING6"] = if (r.ping6 == null) "NR" else if (r.ping6.within(cfg.maxPingLossPct)) "PASS" else if (cfg.ipv6Optional) "WARN" else "FAIL"
             val fail = listOf("LINK", "IPV4", "IPV6", "INET4", "INET6", "PING4", "PING6").firstOrNull { k[it] == "FAIL" }
             val lim = when {
                 it.aborted.isNotBlank() && t0 > 0 -> "before the ONT went down again (${sec(rel(it.endedAt, t0))} s after ONT ON – next power cycle)"
@@ -147,7 +148,7 @@ object Boot {
             if (r.leaseFresh == false) w += "kept the previous DHCP lease (no new DHCPACK after the boot)"
             if (ontIp.isNotBlank() && r.gw4.isNotBlank() && r.gw4 != ontIp) w += "IPv4 gateway ${r.gw4} is not the ONT $ontIp"
             if (r.inet4At > 0 && r.ncsi4At == 0L) w += if (r.medium == "WIFI" && r.adapter.contains("Android")) "Android never validated the network although pings worked" else "Windows NCSI never showed IPv4 Internet although pings worked"
-            if (r.v4At > 0 && r.flaps > 0) w += "link dropped ${r.flaps}x during boot"
+            if (r.flaps > 0) w += "Wi-Fi dropped ${r.flaps}x for less than ${PowerLoss.MIN_OFF_MS / 1000} s after the boot (not a power cut)"
             r.copy(kpi = k, failStage = fail ?: "NONE", passed = fail == null, reason = why, warnings = w)
         }
         return it.copy(media = media, passed = media.all { it.passed })

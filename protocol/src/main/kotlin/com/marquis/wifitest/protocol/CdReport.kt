@@ -300,7 +300,7 @@ object CdReport {
         p.newPage(); header(p, title, sub)
         val c = Cursor(90.0)
         val labels = runs.map { label(it) }
-        val ev = runs.map { it.iterations.events() }
+        val ev = runs.map { it.iterations.events(it.config.maxPingLossPct) }
         val sm = runs.map { it.summary() }
         val totalIt = ev.sumOf { it.iterations }
         val totalPass = sm.sumOf { it.passed }
@@ -436,7 +436,7 @@ object CdReport {
         val sub = "${label(r)} - ${r.runId}"
         p.newPage(); header(p, title, sub)
         val c = Cursor(90.0)
-        val e = r.iterations.events()
+        val e = r.iterations.events(r.config.maxPingLossPct)
         val s = r.summary()
         val b = r.baseline
 
@@ -464,7 +464,7 @@ object CdReport {
             row(p, c, cols, listOf(name, "${ev.pass}", "${ev.fail}", "${ev.notReached}", "${ev.pass} : ${ev.fail}", pct?.let { "$it %" } ?: "-"),
                 color = pctColor(pct), colorCol = 5)
         }
-        p.text(M, c.y + 2, "Ping event PASS = at least one echo reply received. Not reached = iteration failed at an earlier step.", 7.0, color = MUTED)
+        p.text(M, c.y + 2, "Ping event PASS = loss at most ${r.config.maxPingLossPct}%. Not reached = iteration failed at an earlier step.", 7.0, color = MUTED)
         c.y += 12
 
         section(p, c, "Test device")

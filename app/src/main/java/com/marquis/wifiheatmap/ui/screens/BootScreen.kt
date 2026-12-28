@@ -90,6 +90,7 @@ fun BootScreen(vm: AppViewModel, onBack: () -> Unit) {
                 }
             }
 
+            if (!ui.running) item { PreflightCard(com.marquis.wifitest.protocol.Preflight.BOOT) }
             item {
                 SectionCard(title = "SETTINGS") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -102,6 +103,7 @@ fun BootScreen(vm: AppViewModel, onBack: () -> Unit) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         IntField("Settle before ping (s)", cfg.settleSec, Modifier.weight(1f), !ui.running) { cfg = cfg.copy(settleSec = it.coerceIn(0, 120)) }
+                        IntField("Max ping loss (%)", cfg.maxPingLossPct, Modifier.weight(1f), !ui.running) { cfg = cfg.copy(maxPingLossPct = it.coerceIn(0, 99)) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(ontModel, { ontModel = it }, label = { Text("ONT model") }, singleLine = true, enabled = !ui.running, modifier = Modifier.weight(1f))

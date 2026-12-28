@@ -24,6 +24,7 @@ data class MeshConfig(
     val gatewayProbeMs: Int = 500,
     val internetTarget: String = "8.8.8.8",
     val internetProbeMs: Int = 1000,
+    val probeTimeoutMs: Int = 1000,               // gateway reply slower than this = lost (internet: twice this)
     val pingFailSec: Int = 20,                    // consecutive failure longer than this = failure event
     val video: Boolean = true,
     val videoUrl: String = "",                    // "" = Ookla server download endpoint (internet path)
@@ -389,7 +390,10 @@ object MeshAnalyzer {
         if (stalls.isNotEmpty()) reasons += "${stalls.size} video buffering event(s) longer than ${c.stallFailMs / 1000.0} s (max ${"%.1f".format(stalls.maxOf { it.durationMs ?: 0 } / 1000.0)} s)"
         steers.filter { it.grade == "BAD" }.forEach { reasons += "${it.label} at ${Ux.time(it.t)}: data path ${it.interruptMs?.let { g -> "interrupted $g ms" } ?: "did not recover"}" }
 
-        val gw = MeshKpi.ping(gwProbes); val inet = MeshKpi.ping(inetProbes)
+        // the speed burst fills the link on purpose, so its pings say nothing about normal use
+        val load = ev.filter { it.type == MeshEventType.THROUGHPUT }.map { it.t..(it.endT ?: it.t) }
+        fun idle(p: List<UxProbe>) = if (load.isEmpty()) p else p.filter { x -> load.none { x.t in it } }
+        val gw = MeshKpi.ping(idle(gwProbes)); val inet = MeshKpi.ping(idle(inetProbes))
         if ((inet.mos ?: 5.0) < 3.6) obs += "VoIP quality estimate MOS ${inet.mos} (${MeshKpi.mosLabel(inet.mos)}) – RTT ${inet.avgMs} ms, jitter ${inet.jitterMs} ms, loss ${inet.lossPct}%"
         if ((gw.jitterMs ?: 0.0) > 30) obs += "High jitter to the gateway: ${gw.jitterMs} ms (Wi-Fi contention or power save)"
         steers.filter { it.toRssi < it.fromRssi - 5 && it.fromRssi > -70 }.forEach { obs += "Steered from a good link to a weaker one at ${Ux.time(it.t)}: ${it.fromRssi} → ${it.toRssi} dBm" }

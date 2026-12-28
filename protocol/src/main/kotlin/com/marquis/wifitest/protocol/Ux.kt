@@ -67,6 +67,7 @@ data class UxConfig(
     val sampleMs: Int = 300,
     val probeTarget: String = "",          // "" = default gateway (ONT LAN IP)
     val probeIntervalMs: Int = 200,
+    val probeTimeoutMs: Int = 1000,        // a reply slower than this counts as lost
     val internetTarget: String = "8.8.8.8",
     val goodInterruptMs: Int = 150,        // ≤ this: users notice nothing
     val maxInterruptMs: Int = 500,         // > this: FAIL (audible / visible freeze)
@@ -354,13 +355,16 @@ object UxAnalyzer {
                 k = e + 1
             } else k++
         }
-        if (bestS < 0) return Triple(0L, 0, peak)
+        // packets held back during a roam and delivered late are not lost, but the user hears the same gap
+        val arrivals = probes.subList(i0, i1 + 1).mapNotNull { p -> p.rttMs?.let { p.t + it.toLong() } }.sorted()
+        val stall = (arrivals.zipWithNext { a, b -> b - a }.maxOrNull() ?: 0L).minus(intervalMs).takeIf { it >= intervalMs / 2 } ?: 0L       // less is normal jitter
+        if (bestS < 0) return Triple(stall, 0, peak)
         val lost = bestE - bestS + 1
         val okBefore = if (bestS > 0) probes[bestS - 1] else null
         val okAfter = probes.getOrNull(bestE + 1) ?: return Triple(null, lost, peak)     // never recovered (yet)
         val startT = okBefore?.let { it.t + (it.rttMs ?: 0f).toLong() } ?: probes[bestS].t
         val endT = okAfter.t + (okAfter.rttMs ?: 0f).toLong()
-        return Triple((endT - startT - intervalMs).coerceAtLeast(0), lost, peak)
+        return Triple(maxOf(endT - startT - intervalMs, stall), lost, peak)
     }
 
     /** Call traffic stall: samples whose rx rate fell below 20 % of the pre-event median. */
@@ -433,6 +437,7 @@ object UxAnalyzer {
         }
         steers.filter { it.viaDisconnect }.takeIf { it.isNotEmpty() }?.let { obs += "${it.size} steer(s) were hard handovers (Wi-Fi disconnected first) – usually deauth-based steering, not 802.11v/r" }
         sticky(run.samples)?.let { obs += it }
+        if (run.pcapName.isNotBlank()) obs += "PCAPdroid was recording. It works as a VPN and makes ping times higher, so repeat the test without it before you judge the gaps"
         val hiddenMs = timeWhere(run.samples) { it.hidden }
         Visibility.hiddenNote(hiddenMs)?.let { obs += it }
         Visibility.screenOffNote(timeWhere(run.samples) { !it.screenOn })?.let { obs += it }
