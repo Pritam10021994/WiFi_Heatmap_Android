@@ -75,7 +75,7 @@ object RootCauseAnalyzer {
     fun evidence(run: CdRun, it: CdIteration): Evidence {
         val tl = it.timeline.joinToString(" | ") { e -> e.event }
         val assoc = it.assocBssid.ifBlank { ASSOC.find(tl)?.groupValues?.get(1).orEmpty() }.uppercase(Locale.US)
-        val end = it.link.bssid.uppercase(Locale.US)
+        val end = if (it.link.hidden) assoc else it.link.bssid.uppercase(Locale.US)      // hidden by Android ≠ disconnected
         val pingTexts = listOfNotNull(it.ping4, it.ping6).joinToString(" ") { p -> p.error + " " + p.reason }.uppercase(Locale.US)
         val ipOk = it.ipv4Ms != null || it.ipv6Ms != null
         // a ping that could not send a single probe after IP was obtained = the Network was gone (bind failed)

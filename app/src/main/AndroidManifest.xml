@@ -17,6 +17,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Test Case 3: background test runner + Master discovery -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Test services keep location access while minimized / screen off / in a phone call. Without it Android hides
+         SSID, BSSID and network ID from the app, which used to look like a Wi-Fi disconnect. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- Asked once: phone makers' battery savers otherwise pause long tests in the background -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" tools:ignore="BatteryLife" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -62,14 +67,17 @@
 
         <service
             android:name=".cd.TestService"
+            android:foregroundServiceType="location"
             android:exported="false" />
 
         <service
             android:name=".ux.UxOverlayService"
+            android:foregroundServiceType="location"
             android:exported="false" />
 
         <service
             android:name=".mesh.MeshService"
+            android:foregroundServiceType="location"
             android:exported="false" />
 
         <provider

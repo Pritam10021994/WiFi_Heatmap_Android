@@ -14,9 +14,11 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.marquis.wifiheatmap.radio.WifiMath
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.WifiBrief
 import java.io.File
 import java.net.Inet4Address
@@ -37,6 +39,7 @@ class WifiLink(context: Context) {
     private val app = context.applicationContext
     private val wm = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val cm = app.getSystemService(ConnectivityManager::class.java)
+    private val pm = app.getSystemService(PowerManager::class.java)
 
     @Volatile var network: Network? = null
         private set
@@ -130,6 +133,15 @@ class WifiLink(context: Context) {
 
     fun info(): WifiInfo? = runCatching { wm.connectionInfo }.getOrNull()
 
+    /**
+     * The one place that decides "is Wi-Fi connected". Never use networkId / SSID / BSSID for that: Android hides them
+     * while the app has no location access (minimized, screen off, phone call), see [LinkState].
+     */
+    fun linkState(i: WifiInfo? = info()): LinkState =
+        LinkState.of(isEnabled(), i?.supplicantState?.name, i?.bssid, i?.frequency ?: 0, network != null)
+
+    fun screenOn(): Boolean = pm.isInteractive
+
     fun supplicantState(): String = info()?.supplicantState?.name ?: "UNKNOWN"
 
     fun detailedState(): String = runCatching { cm.getNetworkInfo(ConnectivityManager.TYPE_WIFI)?.detailedState?.name }.getOrNull() ?: ""
@@ -199,9 +211,9 @@ class WifiLink(context: Context) {
     fun brief(): WifiBrief {
         val i = info()
         val enabled = isEnabled()
-        val connected = enabled && i != null && i.supplicantState?.name == "COMPLETED" && i.networkId != -1
-        if (!connected) return WifiBrief(wifiEnabled = enabled, connected = false)
-        val freq = i!!.frequency
+        val state = linkState(i)
+        if (i == null || !state.connected) return WifiBrief(wifiEnabled = enabled, connected = false)
+        val freq = i.frequency
         return WifiBrief(
             wifiEnabled = true,
             connected = true,
@@ -221,6 +233,7 @@ class WifiLink(context: Context) {
             gateway = gateway(),
             dns = dns(),
             validated = validated(),
+            hidden = state == LinkState.UP_HIDDEN,
         )
     }
 

@@ -65,7 +65,7 @@ class CaptureEngine(private val wifi: WifiReader, private val cell: CellularRead
             val mean = r.average()
             val sd = sqrt(r.sumOf { (it - mean) * (it - mean) } / r.size)
             val freq = samples.groupingBy { it.frequencyMhz }.eachCount().maxByOrNull { it.value }?.key ?: 0
-            val bssid = samples.groupingBy { it.bssid }.eachCount().maxByOrNull { it.value }?.key ?: ""
+            val bssid = samples.filter { it.bssid.isNotEmpty() }.groupingBy { it.bssid }.eachCount().maxByOrNull { it.value }?.key ?: ""
             val roamed = ontBssid.isNotEmpty() && bssid.isNotEmpty() && !bssid.equals(ontBssid, true)
             return base.copy(
                 captured = true,

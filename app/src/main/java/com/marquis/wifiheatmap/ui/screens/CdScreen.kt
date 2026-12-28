@@ -137,6 +137,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
         else -> ui.run ?: history.firstOrNull()
     }
     val busy = ui.running || ui.state.name == "WIFI_OFF_TIMER"
+    KeepScreenOn(busy)
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(busy) { while (busy) { now = System.currentTimeMillis(); delay(250) } }
 

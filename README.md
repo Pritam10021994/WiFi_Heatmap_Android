@@ -62,7 +62,7 @@ Everything is editable: OFF time, iterations, gap, connect timeout, IP timeout, 
 | Port (0 = 80 / 443) | | TCP / HTTP / HTTPS |
 | Treat ECONNREFUSED as reached | | TCP only |
 | Resolve host names (off = IP targets only, DNS never involved) | | all |
-Runs keep going in the background (foreground service + wake lock). Results: on-screen history, **CSV**, **PDF report**, **lower-layer .log**, *Share all* (CSV + PDF + log), **Sync** → `CD_Runs` + `CD_Iterations` tabs + PDF and log in Drive.
+Runs keep going in the background (foreground service with location access + wake lock): minimizing the app, screen off or a phone call is not a disconnect – see [docs/test-audit.md](docs/test-audit.md), which also lists the known limits of every test. Results: on-screen history, **CSV**, **PDF report**, **lower-layer .log**, *Share all* (CSV + PDF + log), **Sync** → `CD_Runs` + `CD_Iterations` tabs + PDF and log in Drive.
 
 **PDF report summary:** number of iterations performed · auto-connect, **IPv4 address, IPv4 ping, IPv6 address, IPv6 ping pass/fail event ratios** (an event that was never reached because an earlier step failed is counted as "not reached", not as a fail) · Android device (model, Android version, build) · ONT (model, firmware, serial) and Wi-Fi link · configuration · timing min/avg/max · failure causes with the exact lower-layer cause · per-iteration table.
 

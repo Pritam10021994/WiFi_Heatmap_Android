@@ -308,7 +308,7 @@ private fun LiveCard(l: UxLive, onMark: () -> Unit, onStop: () -> Unit, onCall: 
             LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
             Text("● REC ${Ux.dur(now - l.startedAt)} · ${l.caseId} · ${l.app}", color = Brand.Red, fontWeight = FontWeight.Bold)
             val s = l.sample
-            Text(if (s?.connected == true) "${l.node} · ${Ux.bandOf(s.freq)} ch${s.channel} · ${s.rssi} dBm" else "Wi-Fi not connected", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(if (s?.connected == true) "${l.node.ifBlank { "Connected (AP hidden)" }} · ${Ux.bandOf(s.freq)} ch${s.channel} · ${s.rssi} dBm" else "Wi-Fi not connected", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Text("RTT ${l.rttMs?.let { "%.0f ms".format(it) } ?: "lost"} · loss ${l.loss10s}% (10 s) · ${if (s?.call == true) "call active" else "no call yet"}", color = Brand.Muted, fontSize = 13.sp)
             Text("Band steers ${l.bandSteers} · AP steers ${l.apSteers} · drops ${l.drops}", color = Brand.Amber, fontSize = 13.sp)
             l.events.filter { it.type != UxEventType.CALL_START && it.type != UxEventType.CALL_END }.take(4).forEach { e ->

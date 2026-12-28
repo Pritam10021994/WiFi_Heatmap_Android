@@ -92,6 +92,7 @@ fun SurveyScreen(vm: AppViewModel, onBack: () -> Unit, onEditPlan: () -> Unit, o
     val plan by vm.plan.collectAsStateWithLifecycle()
     val cap by vm.capture.collectAsStateWithLifecycle()
     val live by vm.live.collectAsStateWithLifecycle()
+    KeepScreenOn(cap.running)
     val s = session ?: return
     val bmp = plan ?: return
     var confirmPartial by remember { mutableStateOf(false) }

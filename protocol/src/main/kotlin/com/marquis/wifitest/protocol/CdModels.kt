@@ -133,6 +133,8 @@ data class WifiBrief(
     val gateway: String = "",
     val dns: List<String> = emptyList(),
     val validated: Boolean = false,
+    /** Connected, but Android hides SSID / BSSID from the app right now (no location access). */
+    val hidden: Boolean = false,
 )
 
 @Serializable

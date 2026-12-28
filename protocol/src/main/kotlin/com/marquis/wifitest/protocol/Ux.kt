@@ -93,6 +93,9 @@ data class UxSample(
     val txKbps: Int = 0,
     val call: Boolean = false,
     val fg: String = "",
+    /** Connected, but Android hides the BSSID / SSID from the app right now (see [LinkState.UP_HIDDEN]). */
+    val hidden: Boolean = false,
+    val screenOn: Boolean = true,
 )
 
 /** One gateway probe: send time and RTT (null = lost). */
@@ -131,6 +134,8 @@ data class UxEvent(
     val grade: String = "",              // GOOD / OK / BAD / INFO
     val note: String = "",
     val evidence: List<String> = emptyList(),
+    /** The move happened while Android hid the BSSID: [t] is when it became visible, so no gap can be measured. */
+    val timeUnknown: Boolean = false,
 ) {
     val isSteer: Boolean get() = type == UxEventType.BAND_STEER || type == UxEventType.AP_STEER || type == UxEventType.BSSID_CHANGE
     val fromLabel: String get() = listOf(fromNode, Ux.shortBand(fromBand), if (fromCh > 0) "ch$fromCh" else "").filter { it.isNotBlank() }.joinToString(" ")
@@ -271,6 +276,8 @@ class SteeringDetector(private val namer: ApNamer, private val cfg: UxConfig) {
     private var cur: UxSample? = null          // last connected sample
     private var lostAt: Long = 0               // first disconnected sample after cur
     private var lostReported = false
+    private var backAt: Long = 0               // link is up again after lostAt, but the BSSID is still hidden
+    private var hiddenSeen = false             // BSSID was hidden at some point after cur
     private var callOn = false
     private val steers = ArrayList<UxEvent>()
 
@@ -278,7 +285,13 @@ class SteeringDetector(private val namer: ApNamer, private val cfg: UxConfig) {
         val out = ArrayList<UxEvent>()
         if (s.call != callOn) { callOn = s.call; out += UxEvent(s.t, if (s.call) UxEventType.CALL_START else UxEventType.CALL_END, duringCall = true, grade = "INFO", note = s.fg) }
         val c = cur
-        if (!s.connected || s.bssid.isBlank()) {
+        if (s.connected && s.bssid.isBlank()) {      // link is up, Android only hides which AP: neither a loss nor a steer
+            hiddenSeen = true
+            if (lostAt != 0L && backAt == 0L) backAt = s.t
+            return out
+        }
+        if (!s.connected) {
+            if (backAt != 0L) { lostAt = 0; lostReported = false; backAt = 0 }     // came back hidden and dropped again: a new loss
             if (c != null && lostAt == 0L) lostAt = s.t
             if (c != null && !lostReported && s.t - lostAt >= 1500) {           // ignore sub-second blips here; the steer/reconnect reports them
                 lostReported = true
@@ -289,6 +302,8 @@ class SteeringDetector(private val namer: ApNamer, private val cfg: UxConfig) {
         }
         if (c == null) { cur = s; return out }
         val via = lostAt != 0L
+        val upAt = if (backAt != 0L) backAt else s.t
+        val unknown = hiddenSeen && !via
         if (!s.bssid.equals(c.bssid, true)) {
             val fromNode = namer.name(c.bssid); val toNode = namer.name(s.bssid)
             val fb = Ux.bandOf(c.freq); val tb = Ux.bandOf(s.freq)
@@ -302,19 +317,20 @@ class SteeringDetector(private val namer: ApNamer, private val cfg: UxConfig) {
             val ev = UxEvent(
                 t = if (via) lostAt else s.t, type = type, fromBssid = c.bssid, toBssid = s.bssid, fromNode = fromNode, toNode = toNode,
                 fromBand = fb, toBand = tb, fromCh = c.channel, toCh = s.channel, fromRssi = c.rssi, toRssi = s.rssi,
-                handoverMs = s.t - c.t, duringCall = callOn || c.call, viaDisconnect = via, pingPong = pp,
+                handoverMs = if (unknown) null else upAt - c.t, duringCall = callOn || c.call, viaDisconnect = via, pingPong = pp, timeUnknown = unknown,
+                note = if (unknown) "Moved while Android hid the BSSID – exact time and gap unknown" else "",
             )
             steers += ev; out += ev
         } else if (via && lostReported) {
-            out += UxEvent(s.t, UxEventType.RECONNECT, fromBssid = c.bssid, toBssid = s.bssid, fromNode = namer.name(c.bssid), toNode = namer.name(s.bssid),
+            out += UxEvent(upAt, UxEventType.RECONNECT, fromBssid = c.bssid, toBssid = s.bssid, fromNode = namer.name(c.bssid), toNode = namer.name(s.bssid),
                 fromBand = Ux.bandOf(c.freq), toBand = Ux.bandOf(s.freq), fromCh = c.channel, toCh = s.channel, fromRssi = c.rssi, toRssi = s.rssi,
-                handoverMs = s.t - c.t, duringCall = callOn, viaDisconnect = true, grade = "BAD", note = "Reconnected to the same AP after ${(s.t - c.t) / 1000.0} s")
+                handoverMs = upAt - c.t, duringCall = callOn, viaDisconnect = true, grade = "BAD", note = "Reconnected to the same AP after ${(upAt - c.t) / 1000.0} s")
         } else if (s.channel != c.channel && s.channel > 0 && c.channel > 0) {
             out += UxEvent(s.t, UxEventType.CHANNEL_CHANGE, fromBssid = c.bssid, toBssid = s.bssid, fromNode = namer.name(c.bssid), toNode = namer.name(s.bssid),
                 fromBand = Ux.bandOf(c.freq), toBand = Ux.bandOf(s.freq), fromCh = c.channel, toCh = s.channel, fromRssi = c.rssi, toRssi = s.rssi,
                 duringCall = callOn, grade = "INFO", note = "Same BSSID changed channel (DFS / ACS / CSA)")
         }
-        cur = s; lostAt = 0; lostReported = false
+        cur = s; lostAt = 0; lostReported = false; backAt = 0; hiddenSeen = false
         return out
     }
 }
@@ -372,6 +388,7 @@ object UxAnalyzer {
     /** Fills interruption / stall / mechanism / grade of one event. */
     fun enrich(e: UxEvent, probes: List<UxProbe>, samples: List<UxSample>, cfg: UxConfig, evidence: List<String> = e.evidence): UxEvent {
         if (!e.isSteer && e.type != UxEventType.RECONNECT && e.type != UxEventType.DISCONNECT) return e
+        if (e.timeUnknown) return e.copy(grade = "INFO", mechanism = "Unknown – Android hid the BSSID during the move", evidence = evidence)
         val (gap, lost, peak) = interruption(e.t, probes, cfg.probeIntervalMs)
         val stall = if (e.duringCall) mediaStall(e.t, samples) else null
         val mech = SteeringLog.mechanism(evidence, e.viaDisconnect, e.isSteer)
@@ -396,7 +413,8 @@ object UxAnalyzer {
         val callEnds = ev.filter { it.type == UxEventType.CALL_END && run.endedAt - it.t > 5000 }
         val callDrops = callEnds.count { end -> ev.any { (it.isSteer || it.type == UxEventType.DISCONNECT) && it.grade == "BAD" && end.t - it.t in 0..15_000 } }
 
-        if (expected.size < cfg.minExpectedSteers) {
+        val tooFew = expected.size < cfg.minExpectedSteers
+        if (tooFew) {
             reasons += "No ${case.steering.label.lowercase()} happened" + (if (steers.isNotEmpty()) " (saw ${steers.groupBy { it.type.label }.map { "${it.value.size} ${it.key.lowercase()}" }.joinToString(", ")})" else "") +
                 " – the ONT/mesh did not steer the phone. Move until the signal is weak (≤ -70 dBm) or check the steering settings"
         }
@@ -415,6 +433,9 @@ object UxAnalyzer {
         }
         steers.filter { it.viaDisconnect }.takeIf { it.isNotEmpty() }?.let { obs += "${it.size} steer(s) were hard handovers (Wi-Fi disconnected first) – usually deauth-based steering, not 802.11v/r" }
         sticky(run.samples)?.let { obs += it }
+        val hiddenMs = timeWhere(run.samples) { it.hidden }
+        Visibility.hiddenNote(hiddenMs)?.let { obs += it }
+        Visibility.screenOffNote(timeWhere(run.samples) { !it.screenOn })?.let { obs += it }
         if (callMs == 0L) obs += "No VoIP call was detected (audio mode never in-communication) – start the ${run.config.callApp} call before steering"
         val nonExp = steers.size - expected.size
         if (nonExp > 0) obs += "$nonExp other steer(s): " + steers.filter { it !in expected }.groupBy { it.type.label }.map { "${it.value.size} ${it.key.lowercase()}" }.joinToString(", ")
@@ -426,6 +447,8 @@ object UxAnalyzer {
         if (share.size > 1) obs += "Time on each AP/band: " + share.joinToString(", ") { "${it.first} ${pct(it.second, share.sumOf { s -> s.second })}" }
 
         val verdict = when {
+            // "no steering seen" proves nothing when the app could not see the BSSID for part of the run
+            tooFew && reasons.size == 1 && hiddenMs >= Visibility.MIN_MS -> "INCONCLUSIVE"
             reasons.isNotEmpty() -> "FAIL"
             callMs == 0L -> "INCONCLUSIVE"
             else -> "PASS"
@@ -474,11 +497,14 @@ object UxAnalyzer {
         return m.entries.sortedByDescending { it.value }.map { it.key to it.value }
     }
 
+    private fun timeWhere(samples: List<UxSample>, cond: (UxSample) -> Boolean): Long =
+        samples.zipWithNext().sumOf { (a, b) -> if (cond(a)) b.t - a.t else 0L }
+
     /** Longest stretch at ≤ -75 dBm on one BSSID (sticky client: the AP did not steer it away). */
     fun sticky(samples: List<UxSample>): String? {
         var best = 0L; var bssid = ""; var start = 0L; var curB = ""
         for (s in samples) {
-            if (s.connected && s.rssi <= -75 && s.rssi != 0) {
+            if (s.connected && s.bssid.isNotBlank() && s.rssi <= -75 && s.rssi != 0) {
                 if (s.bssid != curB) { curB = s.bssid; start = s.t }
                 if (s.t - start > best) { best = s.t - start; bssid = s.bssid }
             } else { curB = ""; start = 0 }
@@ -550,7 +576,7 @@ object UxExport {
         val namer = ApNamer(r.apNames)
         append('﻿')
         append(line(listOf("Time", "Connected", "AP", "BSSID", "Band", "Channel", "RSSI (dBm)", "Tx link (Mbps)", "Rx link (Mbps)", "Rx (kbps)", "Tx (kbps)",
-            "Probes", "Lost", "Avg RTT (ms)", "Max RTT (ms)", "Call active", "Foreground app")))
+            "Probes", "Lost", "Avg RTT (ms)", "Max RTT (ms)", "Call active", "Foreground app", "AP hidden by Android", "Screen on")))
         var pi = 0; var prevT = 0L
         r.samples.forEach { s ->
             val ps = ArrayList<UxProbe>()
@@ -560,7 +586,7 @@ object UxExport {
             append(line(listOf(Ux.time(s.t), if (s.connected) "Yes" else "No", namer.name(s.bssid), s.bssid, Ux.bandOf(s.freq), s.channel.takeIf { it > 0 },
                 s.rssi.takeIf { s.connected }, s.txMbps.takeIf { s.connected }, s.rxMbps.takeIf { s.connected }, s.rxKbps, s.txKbps,
                 ps.size, ps.size - ok.size, ok.takeIf { it.isNotEmpty() }?.average()?.let { (it * 10).roundToInt() / 10.0 }, ok.maxOrNull(),
-                if (s.call) "Yes" else "No", s.fg)))
+                if (s.call) "Yes" else "No", s.fg, if (s.hidden) "Yes" else "No", if (s.screenOn) "Yes" else "No")))
         }
     }
 }

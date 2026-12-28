@@ -13,6 +13,7 @@ import com.marquis.wifiheatmap.cd.LogCapture
 import com.marquis.wifiheatmap.cd.WifiLink
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifitest.protocol.ApNamer
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.MeshAnalyzer
 import com.marquis.wifitest.protocol.MeshConfig
 import com.marquis.wifitest.protocol.MeshEvent
@@ -308,19 +309,21 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
             val rxK = ((rx - lastRx) * 8 / dt).toInt().coerceAtLeast(0); val txK = ((tx - lastTx) * 8 / dt).toInt().coerceAtLeast(0)
             lastRx = rx; lastTx = tx; lastT = now
             val i = link.info()
-            val connected = i != null && i.supplicantState?.name == "COMPLETED" && i.networkId != -1 && link.isEnabled()
-            val bssid = i?.bssid?.lowercase()?.takeIf { connected && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" } ?: ""
+            val state = link.linkState(i)
+            val connected = i != null && state.connected
+            val hidden = connected && state == LinkState.UP_HIDDEN
+            val bssid = if (state == LinkState.UP) i?.bssid?.lowercase().orEmpty() else ""
             val f = if (connected) i!!.frequency else 0
             val g = synchronized(gw) { gw.lastOrNull { it.t > lastGw } }?.also { lastGw = it.t }
             val n = synchronized(inet) { inet.lastOrNull { it.t > lastIn } }?.also { lastIn = it.t }
             val v = video
-            val s = MeshSample(now, connected && bssid.isNotBlank(), bssid, f, Ux.channelOf(f), if (connected) i!!.rssi else 0,
+            val s = MeshSample(now, connected, bssid, f, Ux.channelOf(f), if (connected) i!!.rssi else 0,
                 if (connected) i!!.txLinkSpeedMbps else 0, if (connected) i!!.rxLinkSpeedMbps else 0, rxK, txK, g?.rttMs, n?.rttMs,
-                v?.bufferMs ?: 0, v != null && v.started && !v.playing && !bursting)
+                v?.bufferMs ?: 0, v != null && v.started && !v.playing && !bursting, hidden, link.screenOn())
             synchronized(samples) { samples += s }
             if (ssid.isBlank() && connected) ssid = link.cleanSsid(i!!.ssid)
             if (connected && ip.isBlank()) ip = link.ipv4()
-            steering?.onSample(UxSample(now, s.connected, bssid, ssid, f, s.channel, s.rssi, s.txMbps, s.rxMbps))?.mapNotNull { MeshEvents.fromUx(it) }?.forEach { onEvent(it) }
+            steering?.onSample(UxSample(now, s.connected, bssid, ssid, f, s.channel, s.rssi, s.txMbps, s.rxMbps, hidden = hidden))?.mapNotNull { MeshEvents.fromUx(it) }?.forEach { onEvent(it) }
             val win = now - 30_000
             _live.value = _live.value.copy(sample = s, node = if (s.connected) namer.name(bssid) else "", zone = if (s.connected) RssiZone.of(s.rssi, cfg) else RssiZone.NONE,
                 gateway = synchronized(gw) { MeshKpi.ping(gw.takeLast(200), win) }, internet = synchronized(inet) { MeshKpi.ping(inet.takeLast(100), win) },

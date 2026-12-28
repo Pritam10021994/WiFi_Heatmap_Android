@@ -20,6 +20,7 @@ import com.marquis.wifiheatmap.cd.LogCapture
 import com.marquis.wifiheatmap.cd.WifiLink
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifitest.protocol.ApNamer
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.Proto
 import com.marquis.wifitest.protocol.SteeringDetector
 import com.marquis.wifitest.protocol.SteeringLog
@@ -290,11 +291,13 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
             if (usage && now - lastFg > 2000) { lastFg = now; foreground()?.let { fg = it } }
             val call = audio.mode == AudioManager.MODE_IN_COMMUNICATION || audio.mode == AudioManager.MODE_IN_CALL
             val i = link.info()
-            val connected = i != null && i.supplicantState?.name == "COMPLETED" && i.networkId != -1 && link.isEnabled()
-            val bssid = i?.bssid?.lowercase()?.takeIf { connected && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" } ?: ""
+            val state = link.linkState(i)
+            val connected = i != null && state.connected
+            val hidden = connected && state == LinkState.UP_HIDDEN
+            val bssid = if (state == LinkState.UP) i?.bssid?.lowercase().orEmpty() else ""
             val f = if (connected) i!!.frequency else 0
-            val s = UxSample(now, connected && bssid.isNotBlank(), bssid, if (connected) link.cleanSsid(i!!.ssid) else "", f, Ux.channelOf(f),
-                if (connected) i!!.rssi else 0, if (connected) i!!.txLinkSpeedMbps else 0, if (connected) i!!.rxLinkSpeedMbps else 0, rxK, txK, call, fg)
+            val s = UxSample(now, connected, bssid, if (connected) link.cleanSsid(i!!.ssid) else "", f, Ux.channelOf(f),
+                if (connected) i!!.rssi else 0, if (connected) i!!.txLinkSpeedMbps else 0, if (connected) i!!.rxLinkSpeedMbps else 0, rxK, txK, call, fg, hidden, link.screenOn())
             synchronized(samples) { samples += s }
             if (ssid.isBlank() && s.ssid.isNotBlank()) ssid = s.ssid
             val ev = detector?.onSample(s).orEmpty()

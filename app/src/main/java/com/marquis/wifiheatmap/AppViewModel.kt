@@ -429,6 +429,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ?: pts.sortedBy { it.index }.firstOrNull { !it.captured }?.index
             _capture.value = CaptureUi(pointIndex = next ?: idx, running = false, elapsed = secs, total = secs,
                 liveRssi = samples.map { it.rssi }, lastDl = updated.dlMbps, lastUl = updated.ulMbps)
+        }.also { j ->
+            // foreground service + locks during the capture, so minimizing the app does not pause it or hide the BSSID
+            val rt = com.marquis.wifiheatmap.cd.TestRuntime.get(ctx)
+            rt.capture.value = "Measuring point $idx"
+            j.invokeOnCompletion { if (captureJob === j) rt.capture.value = null }
         }
     }
 

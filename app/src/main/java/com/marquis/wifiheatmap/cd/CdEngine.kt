@@ -9,6 +9,7 @@ import com.marquis.wifitest.protocol.CdDiagnosis
 import com.marquis.wifitest.protocol.CdIteration
 import com.marquis.wifitest.protocol.CdRun
 import com.marquis.wifitest.protocol.CdStage
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.LowerLayerLog
 import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.PingStats
@@ -118,7 +119,7 @@ class CdEngine(
         val base = link.brief()
         if (!base.wifiEnabled) return "Wi-Fi is OFF – turn it on and connect to the ONT SSID first"
         if (!base.connected) return "Not connected – connect to the ONT Wi-Fi first (Step 1)"
-        if (base.ssid.isBlank()) return "SSID hidden by Android – turn Location ON and grant location permission"
+        if (base.ssid.isBlank()) return "SSID hidden by Android – turn Location ON, set Location permission to 'Allow all the time' and open this app once on the phone"
         stopReason = ""
         val run = CdRun(
             runId = runId,
@@ -305,6 +306,7 @@ class CdEngine(
         val sup = ArrayList<String>()
         val det = ArrayList<String>()
         var lastScanAt = 0L
+        var hiddenAt = 0L          // associated, but Android hides the SSID (app in the background without location access)
         lastWs = -1
         fun sampleDetailed() {
             while (true) {
@@ -324,18 +326,24 @@ class CdEngine(
             sampleDetailed()
             if (radioOnMs != null && now - lastScanAt > 8000) { link.requestScan(); lastScanAt = now }
             if (ss == "COMPLETED") {
-                val cur = link.currentSsid()
+                val b = link.info()
+                val cur = link.cleanSsid(b?.ssid)
+                if (cur.isBlank() && link.linkState(b) == LinkState.UP_HIDDEN) { if (hiddenAt == 0L) hiddenAt = now } else hiddenAt = 0L
                 if (cur == target) {
                     assocAt = now
-                    val b = link.info()
                     assocBssid = b?.bssid?.uppercase(java.util.Locale.US).orEmpty()
                     tl.add("Associated to \"$cur\" ${b?.bssid?.uppercase() ?: ""} ${b?.rssi ?: ""} dBm")
+                    true
+                } else if (hiddenAt != 0L && now - hiddenAt >= 1500) {      // stays hidden: Wi-Fi is connected, only its name is not readable
+                    assocAt = hiddenAt
+                    tl.add("Associated – SSID hidden by Android ${b?.rssi ?: ""} dBm")
+                    warnings += "Android hid the SSID while connecting (app in the background without location access) – could not confirm that it is \"$target\""
                     true
                 } else {
                     if (cur.isNotBlank() && cur != otherSsid) { otherSsid = cur; tl.add("Associated to OTHER network \"$cur\"") }
                     false
                 }
-            } else false
+            } else { hiddenAt = 0L; false }
         }
         if (!connected) {
             val (vis, scanRssi) = link.scanFor(target)

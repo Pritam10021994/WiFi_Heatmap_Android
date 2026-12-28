@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Build
 import com.marquis.wifiheatmap.cd.LogCapture
 import com.marquis.wifiheatmap.cd.Pinger
-import com.marquis.wifiheatmap.cd.TestService
 import com.marquis.wifiheatmap.cd.WifiLink
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifitest.protocol.Boot
@@ -15,6 +14,7 @@ import com.marquis.wifitest.protocol.BootMedium
 import com.marquis.wifitest.protocol.BootReport
 import com.marquis.wifitest.protocol.BootRun
 import com.marquis.wifitest.protocol.CdConfig
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.LowerLayerLog
 import com.marquis.wifitest.protocol.PingStats
 import com.marquis.wifitest.protocol.Proto
@@ -89,7 +89,6 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
         stopReason = ""
         val runId = "BOOT-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         _ui.value = BootUi(running = true, runId = runId, total = cfg.iterations, phase = "Starting…", since = System.currentTimeMillis())
-        TestService.start(app)
         job = scope.launch { run(runId, cfg, tester) }
         return true
     }
@@ -100,11 +99,7 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
     fun delete(i: BootRunInfo) { File(root, i.dir).deleteRecursively(); saveIndex(loadIndex().filter { it.runId != i.runId }); _runs.value = loadIndex() }
 
     // ================================================================= state helpers
-    private fun connected(): Boolean {
-        val i = link.info() ?: return false
-        val b = i.bssid
-        return link.isEnabled() && i.supplicantState?.name == "COMPLETED" && i.networkId != -1 && b != null && b != "02:00:00:00:00:00" && b != "00:00:00:00:00:00"
-    }
+    private fun connected(): Boolean = link.linkState().connected
     private fun globalV6(): List<String> = link.ipv6().filter { a ->
         runCatching { val x = InetAddress.getByName(a); x is Inet6Address && !x.isLinkLocalAddress && !x.isSiteLocalAddress && ((x.address[0].toInt() and 0xe0) == 0x20) }.getOrDefault(false)
     }
@@ -192,7 +187,6 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
                 File(dir, "progress.csv").delete()
                 _runs.value = loadIndex()
                 _ui.value = BootUi(done = _ui.value.done, passed = _ui.value.passed, failed = _ui.value.failed, phase = "Finished: $stopped · report in Downloads/ONT_Heatmaps")
-                if (!com.marquis.wifiheatmap.cd.TestRuntime.get(app).engine.ui.value.running) TestService.stop(app)
             }
         }
     }
@@ -218,10 +212,11 @@ class BootEngine(private val app: Context, private val link: WifiLink) {
             } else {
                 if (m.upAt == 0L) {
                     val i = link.info()
-                    m = m.copy(upAt = now, ssid = link.cleanSsid(i?.ssid), bssid = i?.bssid?.lowercase() ?: "", band = Ux.bandOf(i?.frequency ?: 0),
+                    m = m.copy(upAt = now, ssid = link.cleanSsid(i?.ssid), bssid = i?.bssid?.lowercase()?.takeIf { LinkState.isRealBssid(it) } ?: "", band = Ux.bandOf(i?.frequency ?: 0),
                         channel = Ux.channelOf(i?.frequency ?: 0), rssi = i?.rssi ?: 0, speedMbps = i?.linkSpeed ?: 0)
                     l.m = m; l.t0 = now; tl(l, "ONT detected ON – Wi-Fi connected ${m.ssid} ${m.band} ch${m.channel} ${m.rssi} dBm (${(now - l.lossAt) / 1000} s after the power loss)")
                 }
+                if (m.ssid.isBlank()) link.info()?.takeIf { LinkState.isRealBssid(it.bssid) }?.let { m = m.copy(ssid = link.cleanSsid(it.ssid), bssid = it.bssid.lowercase()) }
                 val v4 = link.ipv4()
                 if (v4.isNotBlank()) {
                     if (v4.startsWith("169.254.")) { if (m.apipaAt == 0L) { m = m.copy(apipaAt = now); tl(l, "APIPA $v4") } }

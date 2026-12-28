@@ -80,6 +80,7 @@ fun MeshScreen(vm: AppViewModel, onBack: () -> Unit) {
     val rt = remember { TestRuntime.get(ctx) }
     val eng = rt.mesh
     val live by eng.live.collectAsStateWithLifecycle()
+    KeepScreenOn(live.running)
     val runs by eng.runs.collectAsStateWithLifecycle()
     val clip = LocalClipboardManager.current
     fun copy(s: String) { clip.setText(AnnotatedString(s)); vm.toast("Copied") }
@@ -235,7 +236,7 @@ private fun MeshLiveCard(l: MeshLive, cfg: MeshConfig, onMark: () -> Unit, onSto
                 }
                 Spacer(Modifier.width(12.dp))
                 Column {
-                    Text(if (s?.connected == true) "${l.node} · ${Ux.shortBand(Ux.bandOf(s.freq))} ch${s.channel}" else "Wi-Fi disconnected", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Text(if (s?.connected == true) "${l.node.ifBlank { "Connected (AP hidden)" }} · ${Ux.shortBand(Ux.bandOf(s.freq))} ch${s.channel}" else "Wi-Fi disconnected", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     Text(if (s?.connected == true) "${l.zone.label} zone · link ${s.txMbps}/${s.rxMbps} Mb/s · ↓${s.rxKbps / 1000.0} ↑${s.txKbps / 1000.0} Mb/s" else "",
                         color = Brand.Muted, fontSize = 12.sp)
                 }
