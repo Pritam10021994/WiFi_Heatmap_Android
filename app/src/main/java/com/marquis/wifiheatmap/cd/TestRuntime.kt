@@ -45,6 +45,8 @@ class TestRuntime private constructor(val app: Context) {
     val mesh = com.marquis.wifiheatmap.mesh.MeshEngine(app, link) { ux.labels() }
     /** Text of a survey capture (Test 1 / 2) in progress; keeps [TestService] running meanwhile. */
     val capture = MutableStateFlow<String?>(null)
+    /** Test 7 – Wi-Fi security validation (pinned lab SSID: wrong-password rejection + control + lockout). */
+    val sec = com.marquis.wifiheatmap.sec.SecEngine(app, link)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     @Volatile private var serviceWanted = false
 
@@ -54,7 +56,7 @@ class TestRuntime private constructor(val app: Context) {
         slave.resumeIfEnabled()
         scope.launch {
             // the only place that starts / stops TestService, so one test ending never takes it away from another
-            combine(engine.ui, slave.ui, boot.ui, capture) { e, s, b, c -> e.running || e.state.name == "WIFI_OFF_TIMER" || s.enabled || b.running || c != null }
+            combine(engine.ui, slave.ui, boot.ui, capture, sec.ui) { e, s, b, c, t -> t.running || e.running || e.state.name == "WIFI_OFF_TIMER" || s.enabled || b.running || c != null }
                 .distinctUntilChanged()
                 .collect { active -> serviceWanted = active; if (active) TestService.start(app) else TestService.stop(app) }
         }
@@ -106,12 +108,13 @@ class TestService : Service() {
         locks = RunLocks(this, "ontwifi:test", hours = 12)
         val rt = TestRuntime.get(this)
         job = scope.launch {
-            combine(rt.engine.ui, rt.slave.ui, rt.boot.ui, rt.capture) { e, s, b, c ->
+            combine(rt.engine.ui, rt.slave.ui, rt.boot.ui, rt.capture, rt.sec.ui) { e, s, b, c, t ->
                 when {
                     b.running -> "Test 4 · boot-up ${b.iteration}/${b.total} · ${b.phase}"
                     e.running -> "Iteration ${e.iteration}${if (e.total > 0) "/${e.total}" else ""} · ${e.phase}"
                     e.state.name == "WIFI_OFF_TIMER" -> e.phase
                     c != null -> c
+                    t.running -> "Test 7 · ${t.phase}"
                     s.enabled -> "Slave mode · ${s.status}"
                     else -> "Idle"
                 }
