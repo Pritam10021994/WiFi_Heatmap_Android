@@ -162,6 +162,7 @@ fun UxScreen(vm: AppViewModel, onBack: () -> Unit) {
         LazyColumn(Modifier.padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (live.running) item { LiveCard(live, onMark = { eng.mark() }, onStop = { eng.stop("Stopped in the app") }, onCall = { launchCallApp() }) }
 
+            if (!live.running) item { PreflightCard(com.marquis.wifitest.protocol.Preflight.STEERING) }
             // ------------------------------------------------------------ STEP 1 – case
             item {
                 SectionCard(title = "STEP 1 · TEST CASE (ONT_MESH_1 – 12)") {
@@ -308,7 +309,7 @@ private fun LiveCard(l: UxLive, onMark: () -> Unit, onStop: () -> Unit, onCall: 
             LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(1000) } }
             Text("● REC ${Ux.dur(now - l.startedAt)} · ${l.caseId} · ${l.app}", color = Brand.Red, fontWeight = FontWeight.Bold)
             val s = l.sample
-            Text(if (s?.connected == true) "${l.node} · ${Ux.bandOf(s.freq)} ch${s.channel} · ${s.rssi} dBm" else "Wi-Fi not connected", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(if (s?.connected == true) "${l.node.ifBlank { "Connected (AP hidden)" }} · ${Ux.bandOf(s.freq)} ch${s.channel} · ${s.rssi} dBm" else "Wi-Fi not connected", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Text("RTT ${l.rttMs?.let { "%.0f ms".format(it) } ?: "lost"} · loss ${l.loss10s}% (10 s) · ${if (s?.call == true) "call active" else "no call yet"}", color = Brand.Muted, fontSize = 13.sp)
             Text("Band steers ${l.bandSteers} · AP steers ${l.apSteers} · drops ${l.drops}", color = Brand.Amber, fontSize = 13.sp)
             l.events.filter { it.type != UxEventType.CALL_START && it.type != UxEventType.CALL_END }.take(4).forEach { e ->

@@ -7,20 +7,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
-import android.net.TrafficStats
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
-import android.system.ErrnoException
-import android.system.Os
-import android.system.OsConstants
-import android.system.StructPollfd
 import com.marquis.wifiheatmap.BuildConfig
+import com.marquis.wifiheatmap.cd.IcmpProber
 import com.marquis.wifiheatmap.cd.LogCapture
+import com.marquis.wifiheatmap.cd.PhoneState
 import com.marquis.wifiheatmap.cd.WifiLink
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifitest.protocol.ApNamer
+import com.marquis.wifitest.protocol.LinkState
+import com.marquis.wifitest.protocol.Preflight
 import com.marquis.wifitest.protocol.Proto
+import com.marquis.wifitest.protocol.RunJournal
 import com.marquis.wifitest.protocol.SteeringDetector
 import com.marquis.wifitest.protocol.SteeringLog
 import com.marquis.wifitest.protocol.Ux
@@ -50,13 +50,9 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import java.io.File
-import java.io.FileDescriptor
-import java.net.Inet6Address
-import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.Random
 import java.util.concurrent.TimeUnit
 
 /** One finished run in the list (small; the full run lives in its run.json). */
@@ -116,8 +112,8 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
     private val events = ArrayList<UxEvent>()
     private val finalized = HashSet<Int>()
     private var jobs = ArrayList<Job>()
-    private var proberThread: Thread? = null
-    @Volatile private var probing = false
+    private var prober: IcmpProber? = null
+    private var journal: RunJournal? = null
     private var capture: LogCapture? = null
     private var runId = ""
     private var runDir: File = root
@@ -130,7 +126,7 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
     private val notes = ArrayList<String>()
     private val dumps = ArrayList<String>()
 
-    init { _runs.value = loadIndex() }
+    init { _runs.value = loadIndex(); scope.launch { recover() } }
 
     // ================================================================= settings
     fun config(): UxConfig = runCatching { Proto.json.decodeFromString(UxConfig.serializer(), prefs.getString("cfg", "") ?: "") }.getOrNull() ?: UxConfig()
@@ -171,12 +167,13 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
             val lc = LogCapture(File(runDir, "$runId.log"), SteeringLog.KEEP)
             if (lc.start()) { capture = lc; lc.mark("Test5_User_Exp ${cfg.caseId} started – ${cfg.callApp}") } else notes += "logcat could not be started"
         } else if (cfg.logcat) notes += "Device Wi-Fi log not captured – grant once: ${LogCapture.GRANT_CMD}"
+        Preflight.check(Preflight.STEERING, PhoneState.read(app, link)).forEach { notes += "At start: ${it.text}" }
         dumpsys("start")
 
         _live.value = UxLive(running = true, runId = runId, caseId = cfg.caseId, app = cfg.callApp, startedAt = startedAt, gateway = cfg.probeTarget.ifBlank { gateway },
             logOn = capture != null, pcapOn = pcap.isNotBlank())
-        jobs = arrayListOf(scope.launch { sampler() }, scope.launch { finisher() })
-        startProber()
+        jobs = arrayListOf(scope.launch { sampler() }, scope.launch { finisher() }, scope.launch { journaler() })
+        prober = IcmpProber("ux", link, { cfg.probeTarget.ifBlank { link.gateway() } }, cfg.probeIntervalMs.coerceIn(50, 2000), cfg.probeTimeoutMs) { p -> synchronized(probes) { probes += p } }.also { it.start() }
         UxOverlayService.start(app)
         return true
     }
@@ -201,9 +198,8 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
     }
 
     private suspend fun finish(reason: String): UxRunInfo {
-        probing = false
         jobs.forEach { it.cancel() }
-        proberThread?.join(1500)
+        prober?.stop()
         if (pcapName.isNotBlank()) runCatching { app.startActivity(PcapDroid.stopIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             .onFailure { notes += "PCAPdroid stop failed: ${it.message} – stop it from its notification" }
         dumpsys("end")
@@ -226,7 +222,44 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
             pcapName = if (pcapName.isNotBlank()) "Download/PCAPdroid/$pcapName" else "", dumpsysFiles = dumps.toList(), notes = notes.toList(),
         )
         run = run.copy(summary = UxAnalyzer.summarize(run))
-        return writeOutputs(run, runDir)
+        return writeOutputs(run, runDir).also { journal?.delete(); journal = null }
+    }
+
+    /** Saves new samples, probes and events every 30 s, so a killed app does not lose the run. */
+    private suspend fun journaler() {
+        val ser = Proto.json
+        val j = RunJournal(File(runDir, RunJournal.NAME)).also { journal = it }
+        j.append(listOf('R' to ser.encodeToString(UxRun.serializer(), UxRun(runId, UxCases.byId(cfg.caseId), cfg, deviceName(), "${Build.MANUFACTURER} ${Build.MODEL}",
+            "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", BuildConfig.VERSION_NAME, tester, ssid, clientMac, gateway, startedAt,
+            apNames = labels, logFile = if (capture != null) "$runId.log" else "", notes = notes.toList()))))
+        var ns = 0; var np = 0; var ne = 0
+        while (scope.isActive && _live.value.running) {
+            delay(30_000)
+            val out = ArrayList<Pair<Char, String>>()
+            synchronized(samples) { samples.drop(ns).also { ns = samples.size } }.forEach { out += 'S' to ser.encodeToString(UxSample.serializer(), it) }
+            synchronized(probes) { probes.drop(np).also { np = probes.size } }.forEach { out += 'P' to ser.encodeToString(UxProbe.serializer(), it) }
+            synchronized(events) { events.drop(ne).also { ne = events.size } }.forEach { out += 'E' to ser.encodeToString(UxEvent.serializer(), it) }
+            runCatching { j.append(out) }
+        }
+    }
+
+    /** Builds the report of runs that were cut off because the phone killed the app. */
+    private fun recover() {
+        root.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            val f = File(dir, RunJournal.NAME)
+            if (!f.exists() || dir.name == runId) return@forEach
+            if (!File(dir, "run.json").exists()) runCatching {
+                val base = RunJournal.read(f, 'R') { Proto.json.decodeFromString(UxRun.serializer(), it) }.firstOrNull() ?: return@runCatching
+                val ss = RunJournal.read(f, 'S') { Proto.json.decodeFromString(UxSample.serializer(), it) }
+                val ps = RunJournal.read(f, 'P') { Proto.json.decodeFromString(UxProbe.serializer(), it) }
+                val es = RunJournal.read(f, 'E') { Proto.json.decodeFromString(UxEvent.serializer(), it) }.map { UxAnalyzer.enrich(it, ps, ss, base.config) }
+                if (ss.isEmpty()) return@runCatching
+                val run = base.copy(samples = ss, probes = ps, events = es.sortedBy { it.t }, endedAt = ss.last().t, stoppedReason = "The phone closed the app during the test – report recovered",
+                    notes = base.notes + "The phone closed the app during the test. This report covers the part until ${Ux.time(ss.last().t)}")
+                writeOutputs(run.copy(summary = UxAnalyzer.summarize(run)), dir)
+            }
+            f.delete()
+        }
     }
 
     /** Writes run.json, PDF, CSVs (and copies to Downloads/ONT_Heatmaps); updates the results list. */
@@ -234,7 +267,7 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
         val base = "UX_${run.case.id}_${run.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${run.runId.removePrefix("UX-")}"
         val pdf = UxReport.build(run)
         val ev = UxExport.eventsCsv(run); val sm = UxExport.samplesCsv(run)
-        File(dir, "run.json").writeText(Proto.json.encodeToString(UxRun.serializer(), run))
+        File(dir, "run.json").bufferedWriter().use { it.write(Proto.json.encodeToString(UxRun.serializer(), run)) }
         File(dir, "$base.pdf").writeBytes(pdf)
         File(dir, "${base}_events.csv").writeText(ev)
         File(dir, "${base}_samples.csv").writeText(sm)
@@ -277,24 +310,33 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
 
     // ================================================================= loops
     private suspend fun sampler() {
-        var lastRx = TrafficStats.getTotalRxBytes(); var lastTx = TrafficStats.getTotalTxBytes(); var lastT = System.currentTimeMillis()
+        var (lastRx, lastTx) = link.wifiBytes(); var lastT = System.currentTimeMillis()
         var fg = ""; var lastFg = 0L
         val audio = app.getSystemService(AudioManager::class.java)
         val usage = usagePermitted()
+        var mobileCall = false
         while (scope.isActive && _live.value.running) {
             val now = System.currentTimeMillis()
-            val rx = TrafficStats.getTotalRxBytes(); val tx = TrafficStats.getTotalTxBytes()
+            val (rx, tx) = link.wifiBytes()
             val dt = (now - lastT).coerceAtLeast(1)
             val rxK = ((rx - lastRx) * 8 / dt).toInt().coerceAtLeast(0); val txK = ((tx - lastTx) * 8 / dt).toInt().coerceAtLeast(0)
             lastRx = rx; lastTx = tx; lastT = now
             if (usage && now - lastFg > 2000) { lastFg = now; foreground()?.let { fg = it } }
-            val call = audio.mode == AudioManager.MODE_IN_COMMUNICATION || audio.mode == AudioManager.MODE_IN_CALL
+            val mode = audio.mode
+            val call = mode == AudioManager.MODE_IN_COMMUNICATION          // WhatsApp / Zoom / Meet; a mobile phone call is IN_CALL and does not use this Wi-Fi path
+            if ((mode == AudioManager.MODE_IN_CALL) != mobileCall) { mobileCall = !mobileCall; mark(if (mobileCall) "Mobile phone call started" else "Mobile phone call ended") }
+            if (cfg.probeTarget.isBlank()) link.gateway().takeIf { it.isNotBlank() && it != gateway }?.let {
+                if (gateway.isNotBlank()) mark("Gateway changed $gateway -> $it")
+                gateway = it; _live.value = _live.value.copy(gateway = it)
+            }
             val i = link.info()
-            val connected = i != null && i.supplicantState?.name == "COMPLETED" && i.networkId != -1 && link.isEnabled()
-            val bssid = i?.bssid?.lowercase()?.takeIf { connected && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" } ?: ""
+            val state = link.linkState(i)
+            val connected = i != null && state.connected
+            val hidden = connected && state == LinkState.UP_HIDDEN
+            val bssid = if (state == LinkState.UP) i?.bssid?.lowercase().orEmpty() else ""
             val f = if (connected) i!!.frequency else 0
-            val s = UxSample(now, connected && bssid.isNotBlank(), bssid, if (connected) link.cleanSsid(i!!.ssid) else "", f, Ux.channelOf(f),
-                if (connected) i!!.rssi else 0, if (connected) i!!.txLinkSpeedMbps else 0, if (connected) i!!.rxLinkSpeedMbps else 0, rxK, txK, call, fg)
+            val s = UxSample(now, connected, bssid, if (connected) link.cleanSsid(i!!.ssid) else "", f, Ux.channelOf(f),
+                if (connected) i!!.rssi else 0, if (connected) i!!.txLinkSpeedMbps else 0, if (connected) i!!.rxLinkSpeedMbps else 0, rxK, txK, call, fg, hidden, link.screenOn())
             synchronized(samples) { samples += s }
             if (ssid.isBlank() && s.ssid.isNotBlank()) ssid = s.ssid
             val ev = detector?.onSample(s).orEmpty()
@@ -309,7 +351,7 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
         while (scope.isActive && _live.value.running) {
             delay(1000)
             val now = System.currentTimeMillis()
-            val todo = synchronized(events) { events.indices.filter { it !in finalized && now - events[it].t > 7000 } }
+            val todo = synchronized(events) { events.indices.filter { it !in finalized && now - events[it].t > 8000 } }
             if (todo.isEmpty()) continue
             val ps = synchronized(probes) { ArrayList(probes) }; val ss = synchronized(samples) { ArrayList(samples) }
             synchronized(events) { todo.forEach { idx -> events[idx] = enrich(events[idx], ps, ss); finalized += idx } }
@@ -344,67 +386,6 @@ class UxEngine(private val app: Context, private val link: WifiLink) {
             last to if (n == 0) 0 else lost * 100 / n
         }
         _live.value = _live.value.copy(sample = s, node = if (s.connected) namer.name(s.bssid) else "", rttMs = rtt, loss10s = loss)
-    }
-
-    // ================================================================= gateway prober (ICMP every probeIntervalMs, bound to Wi-Fi)
-    private fun startProber() {
-        probing = true
-        proberThread = Thread({
-            val interval = cfg.probeIntervalMs.coerceIn(50, 2000)
-            var fd: FileDescriptor? = null; var boundTo: Any? = null; var target: InetAddress? = null
-            val id = Random().nextInt(0xffff); var seq = 0
-            val buf = ByteArray(1024)
-            while (probing) {
-                val t0 = System.currentTimeMillis(); val n0 = System.nanoTime()
-                var rtt: Float? = null
-                try {
-                    if (target == null) target = (cfg.probeTarget.ifBlank { link.gateway() }).takeIf { it.isNotBlank() }?.let { InetAddress.getByName(it) }
-                    val net = link.network
-                    if (fd == null || boundTo != net) {
-                        fd?.let { runCatching { Os.close(it) } }
-                        val t = target
-                        fd = if (t == null) null else Os.socket(if (t is Inet6Address) OsConstants.AF_INET6 else OsConstants.AF_INET, OsConstants.SOCK_DGRAM,
-                            if (t is Inet6Address) OsConstants.IPPROTO_ICMPV6 else OsConstants.IPPROTO_ICMP).also { s -> net?.bindSocket(s) }
-                        boundTo = net
-                    }
-                    val s = fd; val t = target
-                    if (s != null && t != null) {
-                        seq = (seq + 1) and 0xffff
-                        val v6 = t is Inet6Address
-                        val pkt = ByteArray(8 + 32)
-                        pkt[0] = (if (v6) 128 else 8).toByte(); pkt[4] = (id shr 8).toByte(); pkt[5] = id.toByte(); pkt[6] = (seq shr 8).toByte(); pkt[7] = seq.toByte()
-                        if (!v6) { val c = checksum(pkt); pkt[2] = (c shr 8).toByte(); pkt[3] = c.toByte() }
-                        Os.sendto(s, pkt, 0, pkt.size, 0, t, 0)
-                        val by = n0 + interval * 1_000_000L
-                        while (true) {
-                            val left = ((by - System.nanoTime()) / 1_000_000L).toInt(); if (left <= 0) break
-                            val pfd = StructPollfd().apply { this.fd = s; events = OsConstants.POLLIN.toShort() }
-                            if (Os.poll(arrayOf(pfd), left) <= 0) break
-                            val r = Os.recvfrom(s, buf, 0, buf.size, 0, null)
-                            if (r >= 8 && (buf[0].toInt() and 0xff).let { it == 0 || it == 129 } && (((buf[6].toInt() and 0xff) shl 8) or (buf[7].toInt() and 0xff)) == seq) {
-                                rtt = (System.nanoTime() - n0) / 1_000_000f; break
-                            }
-                        }
-                    }
-                } catch (e: ErrnoException) {
-                    fd?.let { runCatching { Os.close(it) } }; fd = null          // ENETUNREACH while roaming: just count as lost, rebind
-                } catch (_: Exception) {
-                    fd?.let { runCatching { Os.close(it) } }; fd = null
-                }
-                synchronized(probes) { probes += UxProbe(t0, rtt) }
-                val rest = interval - (System.nanoTime() - n0) / 1_000_000L
-                if (rest > 0) try { Thread.sleep(rest) } catch (_: InterruptedException) { break }
-            }
-            fd?.let { runCatching { Os.close(it) } }
-        }, "ux-prober").apply { isDaemon = true; start() }
-    }
-
-    private fun checksum(b: ByteArray): Int {
-        var s = 0; var i = 0
-        while (i < b.size - 1) { s += ((b[i].toInt() and 0xff) shl 8) or (b[i + 1].toInt() and 0xff); i += 2 }
-        if (i < b.size) s += (b[i].toInt() and 0xff) shl 8
-        while (s shr 16 != 0) s = (s and 0xffff) + (s shr 16)
-        return s.inv() and 0xffff
     }
 
     // ================================================================= helpers

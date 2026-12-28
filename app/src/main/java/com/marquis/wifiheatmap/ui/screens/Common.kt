@@ -13,9 +13,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import com.marquis.wifiheatmap.data.SessionStatus
 import com.marquis.wifiheatmap.ui.Brand
+
+/** Keeps the screen on while [active]: with the screen off many phones stop refreshing RSSI and scan less for Wi-Fi. */
+@Composable
+fun KeepScreenOn(active: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(active) { view.keepScreenOn = active; onDispose { view.keepScreenOn = false } }
+}
 
 @Composable
 fun AppBar(title: String, subtitle: String? = null, onBack: (() -> Unit)? = null, actions: @Composable RowScope.() -> Unit = {}) {

@@ -40,8 +40,9 @@ object Pinger {
     private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private fun isLiteral(t: String) = IPV4_LITERAL.matches(t) || (t.contains(':') && t.all { it.isLetterOrDigit() || it == ':' || it == '.' || it == '%' })
 
-    fun ping(target: String, ipv6: Boolean, network: Network?, cfg: CdConfig, cancelled: () -> Boolean = { false }): PingStats {
+    fun ping(target: String, ipv6: Boolean, network: Network?, cfg: CdConfig, wifiIsDefault: Boolean = false, cancelled: () -> Boolean = { false }): PingStats {
         val start = System.currentTimeMillis()
+        if (network == null) return PingStats(target = target, method = cfg.pingType, error = "Wi-Fi network not available (ping not sent, so that it cannot go over mobile data)")
         val fam = if (ipv6) "IPv6" else "IPv4"
         if (!cfg.pingResolveNames && !isLiteral(target)) {
             return PingStats(target = target, totalMs = 0, method = cfg.pingType,
@@ -63,7 +64,10 @@ object Pinger {
                     icmp(target, addr, network, cfg, start, stop, deadline)
                 } catch (e: ErrnoException) {
                     if (e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM || e.errno == OsConstants.EPROTONOSUPPORT || e.errno == OsConstants.EAFNOSUPPORT) {
-                        exec(target, addr, cfg, start, "ICMP socket ${OsConstants.errnoName(e.errno)}")
+                        // the ping program always uses the default network
+                        if (wifiIsDefault) exec(target, addr, cfg, start, "ICMP socket ${OsConstants.errnoName(e.errno)}")
+                        else PingStats(target = target, totalMs = System.currentTimeMillis() - start, method = "ICMP",
+                            error = "ICMP socket not permitted (${OsConstants.errnoName(e.errno)}) and Wi-Fi is not the default network – use TCP ping or switch mobile data off")
                     } else {
                         PingStats(target = target, totalMs = System.currentTimeMillis() - start, method = "ICMP",
                             error = e.message ?: (OsConstants.errnoName(e.errno) ?: "errno ${e.errno}"))

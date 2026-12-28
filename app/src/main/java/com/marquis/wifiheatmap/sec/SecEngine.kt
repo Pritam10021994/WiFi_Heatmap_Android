@@ -125,6 +125,7 @@ class SecEngine(
         var pmf = Pmf.UNKNOWN
         var caps = ""
         var bssid = cfg.targetBssid
+        val startedAt = System.currentTimeMillis()
         try {
             // --- detect mode + PMF from the scan
             phase("Scanning for \"${cfg.targetSsid}\"")
@@ -168,7 +169,7 @@ class SecEngine(
                     log("${label}: ${if (a.connected) "CONNECTED" else "rejected"} · ${a.signature.label}")
                     _ui.update { st ->
                         st.copy(run = WifiSecurityAnalyzer.finalize(
-                            SecRun(runId, "Android", device(), cfg.targetSsid, bssid, 0, 0, caps, mode, pmf, attempts.toList()),
+                            SecRun(runId, "Android", device(), cfg.targetSsid, bssid, startedAt, 0, caps, mode, pmf, attempts.toList()),
                             cfg.requirePmf,
                         ))
                     }
@@ -186,7 +187,7 @@ class SecEngine(
                 runCatching { wm.reconnect() }
                 val base = SecRun(
                     runId = runId, platform = "Android", device = device(), ssid = cfg.targetSsid, bssid = bssid,
-                    startedAt = System.currentTimeMillis(), endedAt = System.currentTimeMillis(),
+                    startedAt = startedAt, endedAt = System.currentTimeMillis(),
                     capabilities = caps, detectedMode = mode, pmf = pmf, attempts = attempts.toList(), note = note,
                 )
                 val run = WifiSecurityAnalyzer.finalize(base, cfg.requirePmf)
@@ -229,11 +230,16 @@ class SecEngine(
             runCatching { wm.reconnect() }
             val deadline = start + cfg.attemptTimeoutSec * 1000L
             var stableOk = 0
+            var wasDown = false
             while (System.currentTimeMillis() < deadline && currentCoroutineContext().isActive) {
                 val info = link.info()
-                val sup = info?.supplicantState?.name ?: ""
-                val onTarget = info != null && info.networkId == netId && link.cleanSsid(info.ssid) == cfg.targetSsid
-                if (sup == "COMPLETED" && onTarget) {
+                val state = link.linkState(info)
+                if (!state.connected) wasDown = true
+                // Android can hide the network ID and SSID while the app is in the background. Then a link that came up after
+                // the disconnect above counts: the test network is the only one enabled during an attempt.
+                val hidden = info == null || info.networkId == -1 || link.cleanSsid(info.ssid).isBlank()
+                val onTarget = if (hidden) wasDown else info!!.networkId == netId && link.cleanSsid(info.ssid) == cfg.targetSsid
+                if (state.connected && onTarget) {
                     // require it to hold briefly so a momentary COMPLETED during the handshake isn't a false pass
                     stableOk++
                     if (stableOk >= 3 || !link.ipv4().isNullOrBlank()) { connected = true; break }

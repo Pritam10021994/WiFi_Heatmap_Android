@@ -56,6 +56,14 @@ class CoreLogicTest {
         assertTrue(p.roamed)
     }
 
+    @Test fun hiddenBssidSamplesDoNotHideRoaming() {
+        // 7 samples while Android hid the BSSID (app in the background), 5 with the real one
+        val samples = (0 until 12).map { RssiSample(it * 1000L, -60, 300, 300, 300, 5180, if (it < 7) "" else "AA:BB") }
+        val p = CaptureEngine.summarize(MeasurementPoint(1, NPoint(0.5f, 0.5f)), samples, null, ontBssid = "CC:DD")
+        assertEquals("AA:BB", p.bssid)
+        assertTrue(p.roamed)
+    }
+
     @Test fun analyzerFindsWallsDoorsGateAndInterior() {
         val (px, w, h) = syntheticPlan()
         val (a, g) = FloorPlanAnalyzer.analyzePixels(px, w, h, 1f)

@@ -2,6 +2,7 @@ package com.marquis.wifitest.protocol
 
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -229,12 +230,23 @@ class ReportAndSpeedtestTest {
     }
 
     @Test fun eventRatios() {
-        val e = sampleRun().iterations.events()
+        val e = sampleRun().iterations.events(20)
         assertEquals(4, e.iterations)
         assertEquals(3, e.connect.pass); assertEquals(1, e.connect.fail)
         assertEquals(2, e.ipv4.pass); assertEquals(1, e.ipv4.fail); assertEquals(1, e.ipv4.notReached)
         assertEquals(2, e.ping4.pass); assertEquals(0, e.ping4.fail)
         assertEquals(1, e.ping6.pass); assertEquals(1, e.ping6.fail)
+    }
+
+    @Test fun pingLossLimit() {
+        val oneOfFive = PingStats.from("8.8.8.8", "icmp", listOf(10.0, null, null, null, null), 10, 300)
+        val fourOfFive = PingStats.from("8.8.8.8", "icmp", listOf(10.0, 11.0, 12.0, 13.0, null), 10, 300)
+        assertFalse(oneOfFive.within(20)); assertTrue(fourOfFive.within(20)); assertFalse(fourOfFive.within(10))
+        val e = listOf(CdIteration(1, 1, passed = false, ping4 = oneOfFive), CdIteration(2, 2, passed = true, ping4 = fourOfFive)).events(20)
+        assertEquals(1, e.ping4.pass); assertEquals(1, e.ping4.fail)
+        val bad = CdIteration(1, 1, passed = false, failStage = CdStage.PING4, reason = "loss", connectMs = 2000, ipv4Ms = 2500, ping4 = oneOfFive)
+        assertEquals("RC-PING-LOSS", RootCauseAnalyzer.classify(sampleRun().copy(iterations = listOf(bad)), bad)?.code)
+        assertEquals(99, CdConfig(maxPingLossPct = 500).sanitized().maxPingLossPct)
     }
 
     @Test fun pdfReport() {

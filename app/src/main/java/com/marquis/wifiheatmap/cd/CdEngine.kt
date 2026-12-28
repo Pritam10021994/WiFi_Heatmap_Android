@@ -9,6 +9,7 @@ import com.marquis.wifitest.protocol.CdDiagnosis
 import com.marquis.wifitest.protocol.CdIteration
 import com.marquis.wifitest.protocol.CdRun
 import com.marquis.wifitest.protocol.CdStage
+import com.marquis.wifitest.protocol.LinkState
 import com.marquis.wifitest.protocol.LowerLayerLog
 import com.marquis.wifitest.protocol.OntInfo
 import com.marquis.wifitest.protocol.PingStats
@@ -118,7 +119,7 @@ class CdEngine(
         val base = link.brief()
         if (!base.wifiEnabled) return "Wi-Fi is OFF – turn it on and connect to the ONT SSID first"
         if (!base.connected) return "Not connected – connect to the ONT Wi-Fi first (Step 1)"
-        if (base.ssid.isBlank()) return "SSID hidden by Android – turn Location ON and grant location permission"
+        if (base.ssid.isBlank()) return "SSID hidden by Android – turn Location ON, set Location permission to 'Allow all the time' and open this app once on the phone"
         stopReason = ""
         val run = CdRun(
             runId = runId,
@@ -200,6 +201,10 @@ class CdEngine(
                 onIteration?.invoke(run, itn)
                 if (itn.failStage == CdStage.WIFI_OFF && itn.reason.contains("refused")) {
                     stopReason = "Stopped: Android refused the Wi-Fi toggle"
+                    break
+                }
+                if (cfg.stopAfterFails > 0 && run.iterations.takeLastWhile { !it.passed }.size >= cfg.stopAfterFails) {
+                    stopReason = "Stopped after ${cfg.stopAfterFails} failures in a row – check the ONT now, it is still in the failed state"
                     break
                 }
                 i++
@@ -305,6 +310,7 @@ class CdEngine(
         val sup = ArrayList<String>()
         val det = ArrayList<String>()
         var lastScanAt = 0L
+        var hiddenAt = 0L          // associated, but Android hides the SSID (app in the background without location access)
         lastWs = -1
         fun sampleDetailed() {
             while (true) {
@@ -324,18 +330,24 @@ class CdEngine(
             sampleDetailed()
             if (radioOnMs != null && now - lastScanAt > 8000) { link.requestScan(); lastScanAt = now }
             if (ss == "COMPLETED") {
-                val cur = link.currentSsid()
+                val b = link.info()
+                val cur = link.cleanSsid(b?.ssid)
+                if (cur.isBlank() && link.linkState(b) == LinkState.UP_HIDDEN) { if (hiddenAt == 0L) hiddenAt = now } else hiddenAt = 0L
                 if (cur == target) {
                     assocAt = now
-                    val b = link.info()
                     assocBssid = b?.bssid?.uppercase(java.util.Locale.US).orEmpty()
                     tl.add("Associated to \"$cur\" ${b?.bssid?.uppercase() ?: ""} ${b?.rssi ?: ""} dBm")
+                    true
+                } else if (hiddenAt != 0L && now - hiddenAt >= 1500) {      // stays hidden: Wi-Fi is connected, only its name is not readable
+                    assocAt = hiddenAt
+                    tl.add("Associated – SSID hidden by Android ${b?.rssi ?: ""} dBm")
+                    warnings += "Android hid the SSID while connecting (app in the background without location access) – could not confirm that it is \"$target\""
                     true
                 } else {
                     if (cur.isNotBlank() && cur != otherSsid) { otherSsid = cur; tl.add("Associated to OTHER network \"$cur\"") }
                     false
                 }
-            } else false
+            } else { hiddenAt = 0L; false }
         }
         if (!connected) {
             val (vis, scanRssi) = link.scanFor(target)
@@ -415,7 +427,7 @@ class CdEngine(
         // ---------------- Step 5: ping IPv4 then IPv6, bound to the Wi-Fi network
         if (link.network == null && (v4At != null || v6At != null)) {
             setPhase("Waiting for Android to bring up the Wi-Fi network")
-            if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not bound to Wi-Fi"
+            if (!waitUntil(8000) { link.network != null }) warnings += "Wi-Fi Network object not available – ping not sent, to keep it off mobile data"
         }
         val ipNet = link.network
         var netLost = false
@@ -458,13 +470,13 @@ class CdEngine(
             v4Route = link.hasDefaultRoute(false)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv4Target, false, ipNet, cfg)
+                Pinger.ping(cfg.ipv4Target, false, ipNet, cfg, link.isDefaultNetwork())
             }
             watchNet()
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(false), "IPv4", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping4 = p.copy(reason = r)
             tl.add("Ping IPv4 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
-            if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING4; reason = r }
+            if (!p.within(cfg.maxPingLossPct) && stage == CdStage.NONE) { stage = CdStage.PING4; reason = if (p.received > 0) "$r – limit is ${cfg.maxPingLossPct}%" else r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
         if (v6At != null && cfg.pingV6) {
@@ -478,13 +490,13 @@ class CdEngine(
             v6Route = link.hasDefaultRoute(true)
             val lostBefore = netLost
             val p = runInterruptible(Dispatchers.IO) {
-                Pinger.ping(cfg.ipv6Target, true, ipNet, cfg)
+                Pinger.ping(cfg.ipv6Target, true, ipNet, cfg, link.isDefaultNetwork())
             }
             watchNet()
             val r = CdDiagnosis.ping(CdDiagnosis.PingEvidence(p, link.validated(), link.hasDefaultRoute(true), "IPv6", networkLost = netLost && (lostBefore || p.received < p.sent)))
             ping6 = p.copy(reason = r)
             tl.add("Ping IPv6 ${p.received}/${p.sent} avg ${p.avgMs ?: "-"} ms" + if (r.isNotBlank()) " – $r" else "")
-            if (p.received == 0 && stage == CdStage.NONE) { stage = CdStage.PING6; reason = r }
+            if (!p.within(cfg.maxPingLossPct) && stage == CdStage.NONE) { stage = CdStage.PING6; reason = if (p.received > 0) "$r – limit is ${cfg.maxPingLossPct}%" else r }
             else if (r.isNotBlank() && p.received > 0) warnings += r
         }
         watchNet()

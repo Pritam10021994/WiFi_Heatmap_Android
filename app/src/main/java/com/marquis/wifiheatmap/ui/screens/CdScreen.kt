@@ -84,6 +84,7 @@ import com.marquis.wifiheatmap.ui.KeyValue
 import com.marquis.wifiheatmap.ui.SectionCard
 import com.marquis.wifiheatmap.ui.rssiColor
 import com.marquis.wifitest.protocol.CdConfig
+import com.marquis.wifitest.protocol.Preflight
 import com.marquis.wifitest.protocol.CdDiagnosis
 import com.marquis.wifitest.protocol.CdExport
 import com.marquis.wifitest.protocol.CdIteration
@@ -137,6 +138,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
         else -> ui.run ?: history.firstOrNull()
     }
     val busy = ui.running || ui.state.name == "WIFI_OFF_TIMER"
+    KeepScreenOn(busy)
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(busy) { while (busy) { now = System.currentTimeMillis(); delay(250) } }
 
@@ -249,6 +251,7 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                 }
             }
 
+            if (!busy) item { PreflightCard(Preflight.CONNECT) }
             // ---------------------------------------------------------------- config
             item {
                 SectionCard(title = "TEST SETTINGS (EDITABLE)") {
@@ -266,6 +269,11 @@ fun CdScreen(vm: AppViewModel, onBack: () -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         NumField("Wait before ping (s)", cfg.prePingDelaySec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(prePingDelaySec = it)) }
                         NumField("IPv4→IPv6 ping gap (s)", cfg.pingGapSec, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(pingGapSec = it)) }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NumField("Max ping loss (%)", cfg.maxPingLossPct, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(maxPingLossPct = it.coerceIn(0, 99))) }
+                        NumField("Stop after fails (0=off)", cfg.stopAfterFails, !busy, Modifier.weight(1f)) { setCfg(cfg.copy(stopAfterFails = it)) }
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(onClick = { showPing = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
@@ -478,7 +486,7 @@ private fun NumField(label: String, value: Int, enabled: Boolean, modifier: Modi
 @Composable
 private fun RunSummaryCard(run: CdRun, onCsv: () -> Unit, onPdf: () -> Unit, onLog: () -> Unit, onShare: () -> Unit, onSync: () -> Unit) {
     val s = run.summary()
-    val e = run.iterations.events()
+    val e = run.iterations.events(run.config.maxPingLossPct)
     SectionCard(title = "RESULT · ${run.runId}") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Stat("Pass", "${s.passed}/${s.done}", Brand.Green, Modifier.weight(1f))

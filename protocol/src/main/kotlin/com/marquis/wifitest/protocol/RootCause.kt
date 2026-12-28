@@ -75,7 +75,7 @@ object RootCauseAnalyzer {
     fun evidence(run: CdRun, it: CdIteration): Evidence {
         val tl = it.timeline.joinToString(" | ") { e -> e.event }
         val assoc = it.assocBssid.ifBlank { ASSOC.find(tl)?.groupValues?.get(1).orEmpty() }.uppercase(Locale.US)
-        val end = it.link.bssid.uppercase(Locale.US)
+        val end = if (it.link.hidden) assoc else it.link.bssid.uppercase(Locale.US)      // hidden by Android ≠ disconnected
         val pingTexts = listOfNotNull(it.ping4, it.ping6).joinToString(" ") { p -> p.error + " " + p.reason }.uppercase(Locale.US)
         val ipOk = it.ipv4Ms != null || it.ipv6Ms != null
         // a ping that could not send a single probe after IP was obtained = the Network was gone (bind failed)
@@ -288,6 +288,8 @@ object RootCauseAnalyzer {
                 "Check the ONT WAN / PPPoE status and upstream connectivity at that time.")
             p.received == 0 && it.validatedMs != null -> return RootCause("RC-UP-ICMP-LOSS", "Internet / upstream", "$fam pings lost although internet was validated", p.reason,
                 "Upstream / ISP", "Internet", "Medium", ev, "Repeat with TCP/HTTPS ping type to rule out ICMP filtering; compare other phones at the same time.")
+            p.received > 0 -> return RootCause("RC-PING-LOSS", "Data path", "Too many $fam pings lost (${p.lossPct}%, limit ${run.config.maxPingLossPct}%)", p.reason,
+                "ONT / RF", "L3 $fam", "Medium", ev + llEv, "Compare RSSI and BSSID with good iterations; check channel load, interference and the WAN at that time.")
             else -> return RootCause("RC-PING-OTHER", "Data path", "$fam ping failed", p.reason.ifBlank { it.reason }, "Unknown", "L3 $fam", "Low", ev + llEv)
         }
     }
@@ -323,7 +325,7 @@ object RootCauseAnalyzer {
         if (noV6Dns > 0) out += RunFinding("OBS-V6-NODNS", "IPv6 DNS (RDNSS) not installed", "IPv6 provisioning", "ONT + client", "Medium", noV6Dns, n,
             pattern(noV6Dns, n).let { if (it == "Intermittent") "Observation" else it },
             "Global IPv6 present but only IPv4 DNS servers configured — RDNSS from the ONT's RA was not accepted.", raFix(androidApi(run.android)))
-        val lossy = run.iterations.count { listOfNotNull(it.ping4, it.ping6).any { p -> p.received in 1 until p.sent } }
+        val lossy = run.iterations.count { listOfNotNull(it.ping4, it.ping6).any { p -> p.received in 1 until p.sent } && it.passed }
         if (lossy > 0) out += RunFinding("OBS-PING-LOSS", "Partial ping loss (iteration still passed)", "Data path", "ONT / RF", "Medium", lossy, n, "Observation",
             "Some echo replies lost in $lossy iteration(s).", "Compare RSSI and BSSID of lossy iterations; check airtime / interference.")
         return out.sortedWith(compareBy<RunFinding> { if (it.pattern == "Observation") 1 else 0 }.thenByDescending { it.count })

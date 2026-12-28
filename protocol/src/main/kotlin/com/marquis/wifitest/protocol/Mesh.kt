@@ -24,6 +24,7 @@ data class MeshConfig(
     val gatewayProbeMs: Int = 500,
     val internetTarget: String = "8.8.8.8",
     val internetProbeMs: Int = 1000,
+    val probeTimeoutMs: Int = 1000,               // gateway reply slower than this = lost (internet: twice this)
     val pingFailSec: Int = 20,                    // consecutive failure longer than this = failure event
     val video: Boolean = true,
     val videoUrl: String = "",                    // "" = Ookla server download endpoint (internet path)
@@ -84,6 +85,9 @@ data class MeshSample(
     val inetRtt: Float? = null,
     val videoBufferMs: Long = 0,
     val videoStalled: Boolean = false,
+    /** Connected, but Android hides the BSSID from the app right now (see [LinkState.UP_HIDDEN]). */
+    val hidden: Boolean = false,
+    val screenOn: Boolean = true,
 )
 
 @Serializable
@@ -105,6 +109,8 @@ data class MeshEvent(
     val note: String = "",
     val logFolder: String = "",        // per-event log folder (phone + hub)
     val evidence: List<String> = emptyList(),
+    /** Steer that happened while Android hid the BSSID: its time and gap are not known. */
+    val timeUnknown: Boolean = false,
 ) {
     val label: String get() = when (type) {
         MeshEventType.BAND_STEER, MeshEventType.AP_STEER, MeshEventType.ROAM ->
@@ -352,12 +358,14 @@ object MeshEvents {
         return MeshEvent(e.t, type, fromNode = e.fromNode, toNode = e.toNode, fromBand = e.fromBand, toBand = e.toBand, fromBssid = e.fromBssid,
             toBssid = e.toBssid, fromRssi = e.fromRssi, toRssi = e.toRssi, durationMs = if (e.type == UxEventType.RECONNECT) e.handoverMs else null,
             grade = when (type) { MeshEventType.WIFI_DISCONNECT, MeshEventType.WIFI_RECONNECT -> "BAD"; MeshEventType.CHANNEL_CHANGE -> "INFO"; else -> "" },
+            timeUnknown = e.timeUnknown,
             note = e.note + if (e.viaDisconnect && e.isSteer) " (hard handover: Wi-Fi dropped first)" else "")
     }
 
     /** Grades a steer from the gateway-probe gap around it (same rule as Test 5). */
     fun gradeSteer(e: MeshEvent, probes: List<UxProbe>, intervalMs: Int, goodMs: Long = 150, badMs: Long = 500): MeshEvent {
         if (e.type !in setOf(MeshEventType.BAND_STEER, MeshEventType.AP_STEER, MeshEventType.ROAM)) return e
+        if (e.timeUnknown) return e.copy(grade = "INFO")
         val (gap, lost, _) = UxAnalyzer.interruption(e.t, probes, intervalMs)
         val g = when { gap == null -> if (lost > 0) "BAD" else "OK"; gap <= goodMs -> "GOOD"; gap <= badMs -> "OK"; else -> "BAD" }
         return e.copy(interruptMs = gap, grade = g)
@@ -382,17 +390,23 @@ object MeshAnalyzer {
         if (stalls.isNotEmpty()) reasons += "${stalls.size} video buffering event(s) longer than ${c.stallFailMs / 1000.0} s (max ${"%.1f".format(stalls.maxOf { it.durationMs ?: 0 } / 1000.0)} s)"
         steers.filter { it.grade == "BAD" }.forEach { reasons += "${it.label} at ${Ux.time(it.t)}: data path ${it.interruptMs?.let { g -> "interrupted $g ms" } ?: "did not recover"}" }
 
-        val gw = MeshKpi.ping(gwProbes); val inet = MeshKpi.ping(inetProbes)
+        // the speed burst fills the link on purpose, so its pings say nothing about normal use
+        val load = ev.filter { it.type == MeshEventType.THROUGHPUT }.map { it.t..(it.endT ?: it.t) }
+        fun idle(p: List<UxProbe>) = if (load.isEmpty()) p else p.filter { x -> load.none { x.t in it } }
+        val gw = MeshKpi.ping(idle(gwProbes)); val inet = MeshKpi.ping(idle(inetProbes))
         if ((inet.mos ?: 5.0) < 3.6) obs += "VoIP quality estimate MOS ${inet.mos} (${MeshKpi.mosLabel(inet.mos)}) – RTT ${inet.avgMs} ms, jitter ${inet.jitterMs} ms, loss ${inet.lossPct}%"
         if ((gw.jitterMs ?: 0.0) > 30) obs += "High jitter to the gateway: ${gw.jitterMs} ms (Wi-Fi contention or power save)"
         steers.filter { it.toRssi < it.fromRssi - 5 && it.fromRssi > -70 }.forEach { obs += "Steered from a good link to a weaker one at ${Ux.time(it.t)}: ${it.fromRssi} → ${it.toRssi} dBm" }
         val namer = ApNamer(run.apNames)
         val zone = share(run.samples) { s -> if (s.connected) RssiZone.of(s.rssi, c).label else RssiZone.NONE.label }
-        val node = share(run.samples.filter { it.connected }) { s -> "${namer.name(s.bssid)} ${Ux.shortBand(Ux.bandOf(s.freq))}" }
+        val node = share(run.samples.filter { it.connected && it.bssid.isNotBlank() }) { s -> "${namer.name(s.bssid)} ${Ux.shortBand(Ux.bandOf(s.freq))}" }
         val badShare = zone.filter { it.first == RssiZone.BAD.label }.sumOf { it.second }
         val tot = zone.sumOf { it.second }.coerceAtLeast(1)
         if (badShare * 100 / tot >= 10) obs += "${badShare * 100 / tot}% of the time in the red zone (< ${c.poor} dBm) – check AP placement or steering thresholds"
         sticky(run.samples, c)?.let { obs += it }
+        fun time(cond: (MeshSample) -> Boolean) = run.samples.zipWithNext().sumOf { (a, b) -> if (cond(a)) b.t - a.t else 0L }
+        Visibility.hiddenNote(time { it.hidden })?.let { obs += it }
+        Visibility.screenOffNote(time { !it.screenOn })?.let { obs += it }
         if (bursts.isNotEmpty()) obs += "Throughput bursts: min ${"%.0f".format(bursts.min())} / avg ${"%.0f".format(bursts.average())} / max ${"%.0f".format(bursts.max())} Mb/s"
         val verdict = when { reasons.isNotEmpty() -> "FAIL"; run.samples.none { it.connected } -> "INCONCLUSIVE"; else -> "PASS" }
         return MeshSummary(verdict, reasons, obs,
@@ -412,7 +426,7 @@ object MeshAnalyzer {
     private fun sticky(samples: List<MeshSample>, c: MeshConfig): String? {
         var best = 0L; var start = 0L; var cur = ""
         for (s in samples) {
-            if (s.connected && s.rssi != 0 && s.rssi < c.poor) {
+            if (s.connected && s.bssid.isNotBlank() && s.rssi != 0 && s.rssi < c.poor) {
                 if (s.bssid != cur) { cur = s.bssid; start = s.t }
                 best = max(best, s.t - start)
             } else { cur = ""; start = 0 }
@@ -427,7 +441,7 @@ object MeshExport {
     private fun line(v: List<Any?>) = v.joinToString(",") { q(it) } + "\r\n"
 
     val SAMPLE_HEADERS = listOf("Time", "Connected", "Node", "BSSID", "Band", "Channel", "RSSI (dBm)", "Zone", "Tx link (Mbps)", "Rx link (Mbps)",
-        "Down (kbps)", "Up (kbps)", "Gateway RTT (ms)", "Internet RTT (ms)", "Video buffer (s)", "Video stalled")
+        "Down (kbps)", "Up (kbps)", "Gateway RTT (ms)", "Internet RTT (ms)", "Video buffer (s)", "Video stalled", "AP hidden by Android", "Screen on")
     val EVENT_HEADERS = listOf("Time", "End", "Event", "Failure", "Duration (ms)", "From", "To", "From BSSID", "To BSSID", "From RSSI", "To RSSI",
         "Interruption (ms)", "Grade", "Note", "Log folder")
 
@@ -435,9 +449,10 @@ object MeshExport {
         val namer = ApNamer(r.apNames)
         append('﻿'); append(line(SAMPLE_HEADERS))
         r.samples.filter { it.t in from..to }.forEach { s ->
-            append(line(listOf(Ux.time(s.t), if (s.connected) "Yes" else "No", if (s.connected) namer.name(s.bssid) else "", s.bssid, Ux.bandOf(s.freq), s.channel.takeIf { it > 0 },
+            append(line(listOf(Ux.time(s.t), if (s.connected) "Yes" else "No", if (s.connected && s.bssid.isNotBlank()) namer.name(s.bssid) else "", s.bssid, Ux.bandOf(s.freq), s.channel.takeIf { it > 0 },
                 s.rssi.takeIf { s.connected }, if (s.connected) RssiZone.of(s.rssi, r.config).label else RssiZone.NONE.label, s.txMbps.takeIf { s.connected }, s.rxMbps.takeIf { s.connected },
-                s.rxKbps, s.txKbps, s.gwRtt, s.inetRtt, "%.1f".format(s.videoBufferMs / 1000.0), if (s.videoStalled) "Yes" else "No")))
+                s.rxKbps, s.txKbps, s.gwRtt, s.inetRtt, "%.1f".format(s.videoBufferMs / 1000.0), if (s.videoStalled) "Yes" else "No",
+                if (s.hidden) "Yes" else "No", if (s.screenOn) "Yes" else "No")))
         }
     }
 

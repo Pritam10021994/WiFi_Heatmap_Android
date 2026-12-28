@@ -15,7 +15,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
@@ -30,6 +29,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.marquis.wifiheatmap.MainActivity
 import com.marquis.wifiheatmap.R
+import com.marquis.wifiheatmap.cd.RunLocks
 import com.marquis.wifiheatmap.cd.TestRuntime
 import com.marquis.wifitest.protocol.Ux
 import com.marquis.wifitest.protocol.UxEventType
@@ -54,7 +54,7 @@ class UxOverlayService : Service() {
     private var barLp: WindowManager.LayoutParams? = null
     private var panelLp: WindowManager.LayoutParams? = null
     private val ui = Handler(Looper.getMainLooper())
-    private var wakeLock: PowerManager.WakeLock? = null
+    private var locks: RunLocks? = null
     private var lastSteer = 0L
     private var stopArmedAt = 0L
     private var collapsed = false
@@ -78,8 +78,7 @@ class UxOverlayService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Steering test (Test 5)", NotificationManager.IMPORTANCE_LOW))
         startForeground(NOTIF_ID, notif("Recording steering…"))
-        wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ontwifi:ux")
-            .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
+        locks = RunLocks(this, "ontwifi:ux", hours = 6)
         val eng = TestRuntime.get(this).ux
         bgAlpha = eng.config().overlayAlpha
         if (Settings.canDrawOverlays(this)) runCatching { addOverlay() }
@@ -93,6 +92,7 @@ class UxOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIF_ID, notif(lastNotif.ifBlank { "Recording steering…" }))      // renews the location access, see TestRuntime.onAppVisible()
         val eng = TestRuntime.get(this).ux
         when (intent?.action) {
             ACTION_STOP -> eng.stop("Stopped from the notification")
@@ -104,7 +104,7 @@ class UxOverlayService : Service() {
     override fun onDestroy() {
         job?.cancel(); scope.coroutineContext[Job]?.cancel()
         removeOverlay()
-        runCatching { wakeLock?.release() }
+        locks?.release()
         super.onDestroy()
     }
 
@@ -147,7 +147,9 @@ class UxOverlayService : Service() {
         b.addView(bStop, gap())
         val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         val blp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT).apply {
+            // keep the screen on during the run: many phones stop refreshing RSSI when it is off
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(90)
         }
         // drag by the REC label / bar background
@@ -227,9 +229,9 @@ class UxOverlayService : Service() {
         if (s == null || !s.connected) {
             tLink.text = "Wi-Fi not connected"; tLink.setTextColor(Color.rgb(248, 113, 113)); tBssid.text = ""
         } else {
-            tLink.text = "${l.node} · ${Ux.shortBand(Ux.bandOf(s.freq))} ch${s.channel} · ${s.rssi} dBm"
+            tLink.text = "${l.node.ifBlank { "Connected (AP hidden)" }} · ${Ux.shortBand(Ux.bandOf(s.freq))} ch${s.channel} · ${s.rssi} dBm"
             tLink.setTextColor(rssiColor(s.rssi))
-            tBssid.text = "${s.bssid} · link ${s.txMbps}/${s.rxMbps} Mbps"
+            tBssid.text = "${s.bssid.ifBlank { "Android hides the BSSID" }} · link ${s.txMbps}/${s.rxMbps} Mbps"
         }
         tData.text = "GW ${l.gateway}  RTT ${l.rttMs?.let { "%.0f ms".format(it) } ?: "lost"} · loss ${l.loss10s}%  ↓${s?.rxKbps ?: 0} ↑${s?.txKbps ?: 0} kbps"
         tData.setTextColor(if (l.rttMs == null || l.loss10s >= 10) Color.rgb(248, 113, 113) else Color.WHITE)
@@ -264,7 +266,7 @@ class UxOverlayService : Service() {
     private var lastNotif = ""
     private fun updateNotif(l: UxLive) {
         val s = l.sample
-        val text = "${l.caseId} · ${if (s?.connected == true) "${l.node} ${Ux.shortBand(Ux.bandOf(s.freq))} ${s.rssi} dBm" else "not connected"} · band ${l.bandSteers} · AP ${l.apSteers}"
+        val text = "${l.caseId} · ${if (s?.connected == true) "${l.node.ifBlank { "connected" }} ${Ux.shortBand(Ux.bandOf(s.freq))} ${s.rssi} dBm" else "not connected"} · band ${l.bandSteers} · AP ${l.apSteers}"
         if (text == lastNotif) return
         lastNotif = text
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif(text))

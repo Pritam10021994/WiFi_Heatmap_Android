@@ -78,6 +78,11 @@ class MainActivity : ComponentActivity() {
         intent.getStringExtra(EXTRA_OPEN)?.let { openRequest.value = it }
     }
 
+    override fun onResume() {
+        super.onResume()
+        com.marquis.wifiheatmap.cd.TestRuntime.get(this).onAppVisible()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -97,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun PermissionGate() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     val perms = buildList {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
         add(Manifest.permission.ACCESS_COARSE_LOCATION)
@@ -104,8 +110,20 @@ private fun PermissionGate() {
         if (Build.VERSION.SDK_INT <= 29) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
     }.toTypedArray()
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { askBatteryExemptionOnce(ctx) }
     LaunchedEffect(Unit) { launcher.launch(perms) }
+}
+
+/** Battery savers pause long tests when the app is minimized; Android shows its own yes / no dialog, asked only once. */
+@android.annotation.SuppressLint("BatteryLife")
+private fun askBatteryExemptionOnce(ctx: android.content.Context) {
+    val prefs = ctx.getSharedPreferences("setup", android.content.Context.MODE_PRIVATE)
+    val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+    if (prefs.getBoolean("batteryAsked", false) || pm.isIgnoringBatteryOptimizations(ctx.packageName)) return
+    prefs.edit().putBoolean("batteryAsked", true).apply()
+    runCatching {
+        ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:${ctx.packageName}")))
+    }
 }
 
 /** Where to resume an existing survey. */

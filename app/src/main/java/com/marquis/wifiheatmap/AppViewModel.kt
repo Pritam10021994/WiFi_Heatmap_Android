@@ -377,8 +377,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val s = _current.value ?: return@launch
             val base = s.points.firstOrNull { it.index == idx } ?: return@launch
-            var updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid)
-            if (!updated.captured) toast("No Wi-Fi samples – connect the phone to the ONT SSID")
+            var updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid, planned = secs)
+            if (!updated.captured) toast(if (samples.isEmpty()) "No Wi-Fi samples – connect the phone to the ONT SSID" else "Wi-Fi was lost during the capture (${samples.size} of $secs samples) – measure point $idx again")
+            else if (updated.sampleCount < samples.size) toast("Point $idx: the phone changed AP during the capture – only the main AP is used, better measure again")
             else if (updated.roamed) toast("Point $idx: phone was on a different BSSID (${updated.bssid})")
 
             // ---- Test Case 2: throughput at the same point
@@ -429,6 +430,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ?: pts.sortedBy { it.index }.firstOrNull { !it.captured }?.index
             _capture.value = CaptureUi(pointIndex = next ?: idx, running = false, elapsed = secs, total = secs,
                 liveRssi = samples.map { it.rssi }, lastDl = updated.dlMbps, lastUl = updated.ulMbps)
+        }.also { j ->
+            // foreground service + locks during the capture, so minimizing the app does not pause it or hide the BSSID
+            val rt = com.marquis.wifiheatmap.cd.TestRuntime.get(ctx)
+            rt.capture.value = "Measuring point $idx"
+            j.invokeOnCompletion { if (captureJob === j) rt.capture.value = null }
         }
     }
 
