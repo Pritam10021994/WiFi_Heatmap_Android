@@ -2,14 +2,11 @@ package com.marquis.wifiheatmap.mesh
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.TrafficStats
 import android.os.Build
-import android.system.ErrnoException
-import android.system.Os
-import android.system.OsConstants
-import android.system.StructPollfd
 import com.marquis.wifiheatmap.BuildConfig
+import com.marquis.wifiheatmap.cd.IcmpProber
 import com.marquis.wifiheatmap.cd.LogCapture
+import com.marquis.wifiheatmap.cd.PhoneState
 import com.marquis.wifiheatmap.cd.WifiLink
 import com.marquis.wifiheatmap.export.Exporters
 import com.marquis.wifitest.protocol.ApNamer
@@ -27,8 +24,10 @@ import com.marquis.wifitest.protocol.MeshSample
 import com.marquis.wifitest.protocol.PhoneStatus
 import com.marquis.wifitest.protocol.PingFailDetector
 import com.marquis.wifitest.protocol.PingKpi
+import com.marquis.wifitest.protocol.Preflight
 import com.marquis.wifitest.protocol.Proto
 import com.marquis.wifitest.protocol.RssiZone
+import com.marquis.wifitest.protocol.RunJournal
 import com.marquis.wifitest.protocol.SteeringDetector
 import com.marquis.wifitest.protocol.SteeringLog
 import com.marquis.wifitest.protocol.Ux
@@ -52,10 +51,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
-import java.io.FileDescriptor
 import java.net.HttpURLConnection
-import java.net.Inet6Address
-import java.net.InetAddress
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -133,7 +129,9 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
     private var ip = ""
     private val notes = ArrayList<String>()
 
-    init { _runs.value = loadIndex() }
+    private var journal: RunJournal? = null
+
+    init { _runs.value = loadIndex(); scope.launch { recover() } }
 
     fun config(): MeshConfig = runCatching { Proto.json.decodeFromString(MeshConfig.serializer(), prefs.getString("cfg", "") ?: "") }.getOrNull() ?: MeshConfig()
     fun saveConfig(c: MeshConfig) = prefs.edit().putString("cfg", Proto.json.encodeToString(MeshConfig.serializer(), c)).apply()
@@ -157,6 +155,8 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
         gwFail = PingFailDetector(MeshEventType.GATEWAY_PING_FAIL, c.gatewayTarget.ifBlank { gateway.ifBlank { "gateway" } }, failMs)
         inetFail = PingFailDetector(MeshEventType.INTERNET_PING_FAIL, c.internetTarget, failMs)
 
+        Preflight.check(Preflight.MESH, PhoneState.read(app, link)).forEach { notes += "At start: ${it.text}" }
+
         capture = null
         if (c.logcat && logcatPermitted()) {
             val lc = LogCapture(File(runDir, "$runId.log"), SteeringLog.KEEP)
@@ -165,10 +165,10 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
 
         _live.value = MeshLive(running = true, runId = runId, startedAt = startedAt, logOn = capture != null, hubOk = if (c.hubUrl.isBlank()) null else false)
         probers.clear()
-        probers += IcmpProber("gw", link, { cfg.gatewayTarget.ifBlank { link.gateway() } }, c.gatewayProbeMs) { p -> synchronized(gw) { gw += p }; gwFail?.onProbe(p)?.let { onEvent(it) } }
-        probers += IcmpProber("inet", link, { cfg.internetTarget }, c.internetProbeMs) { p -> synchronized(inet) { inet += p }; inetFail?.onProbe(p)?.let { onEvent(it) } }
+        probers += IcmpProber("gw", link, { cfg.gatewayTarget.ifBlank { link.gateway() } }, c.gatewayProbeMs, c.probeTimeoutMs) { p -> synchronized(gw) { gw += p }; gwFail?.onProbe(p)?.let { onEvent(it) } }
+        probers += IcmpProber("inet", link, { cfg.internetTarget }, c.internetProbeMs, c.probeTimeoutMs * 2) { p -> synchronized(inet) { inet += p }; inetFail?.onProbe(p)?.let { onEvent(it) } }
         probers.forEach { it.start() }
-        jobs.clear(); jobs += scope.launch { sampler() }; jobs += scope.launch { grader() }
+        jobs.clear(); jobs += scope.launch { sampler() }; jobs += scope.launch { grader() }; jobs += scope.launch { journaler() }
         if (c.video) jobs += scope.launch { videoLoop() }
         if (c.burstEveryMin > 0) jobs += scope.launch { burstLoop() }
         if (c.hubUrl.isNotBlank()) jobs += scope.launch { reporter() }
@@ -211,10 +211,51 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
             samples = synchronized(samples) { ArrayList(samples) }, events = evs, logFile = if (capture != null) "$runId.log" else "", notes = notes.toList())
         run = run.copy(summary = MeshAnalyzer.summarize(run, gws, ins, videoKpi(), synchronized(bursts) { bursts.toList() }))
         postHub("/phone", status(final = true))
-        return writeOutputs(run)
+        return writeOutputs(run, runDir).also { journal?.delete(); journal = null }
     }
 
-    private fun writeOutputs(run: MeshRun): MeshRunInfo {
+    /** Saves new samples, probes and events every 30 s, so a killed app does not lose the run. */
+    private suspend fun journaler() {
+        val ser = Proto.json
+        val j = RunJournal(File(runDir, RunJournal.NAME)).also { journal = it }
+        j.append(listOf('R' to ser.encodeToString(MeshRun.serializer(), MeshRun(runId, cfg, deviceName = deviceName(), deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+            android = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", appVersion = BuildConfig.VERSION_NAME, tester = tester, ssid = ssid, ip = ip, gateway = gateway,
+            startedAt = startedAt, apNames = labels(), logFile = if (capture != null) "$runId.log" else "", notes = notes.toList()))))
+        var ns = 0; var ng = 0; var ni = 0; var saved: List<MeshEvent> = emptyList()
+        while (scope.isActive && _live.value.running) {
+            delay(30_000)
+            val out = ArrayList<Pair<Char, String>>()
+            synchronized(samples) { samples.drop(ns).also { ns = samples.size } }.forEach { out += 'S' to ser.encodeToString(MeshSample.serializer(), it) }
+            synchronized(gw) { gw.drop(ng).also { ng = gw.size } }.forEach { out += 'G' to ser.encodeToString(UxProbe.serializer(), it) }
+            synchronized(inet) { inet.drop(ni).also { ni = inet.size } }.forEach { out += 'I' to ser.encodeToString(UxProbe.serializer(), it) }
+            val ev = synchronized(events) { events.toList() }          // an event can still change (end time, grade): the last copy wins
+            ev.filterIndexed { i, e -> saved.getOrNull(i) != e }.forEach { out += 'E' to ser.encodeToString(MeshEvent.serializer(), it) }
+            saved = ev
+            runCatching { j.append(out) }
+        }
+    }
+
+    /** Builds the report of runs that were cut off because the phone killed the app. */
+    private fun recover() {
+        root.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            val f = File(dir, RunJournal.NAME)
+            if (!f.exists() || dir.name == runId) return@forEach
+            if (!File(dir, "run.json").exists()) runCatching {
+                val base = RunJournal.read(f, 'R') { Proto.json.decodeFromString(MeshRun.serializer(), it) }.firstOrNull() ?: return@runCatching
+                val ss = RunJournal.read(f, 'S') { Proto.json.decodeFromString(MeshSample.serializer(), it) }
+                val gws = RunJournal.read(f, 'G') { Proto.json.decodeFromString(UxProbe.serializer(), it) }
+                val ins = RunJournal.read(f, 'I') { Proto.json.decodeFromString(UxProbe.serializer(), it) }
+                val es = RunJournal.read(f, 'E') { Proto.json.decodeFromString(MeshEvent.serializer(), it) }.associateBy { key(it) }.values.map { MeshEvents.gradeSteer(it, gws, base.config.gatewayProbeMs) }
+                if (ss.isEmpty()) return@runCatching
+                val run = base.copy(samples = ss, events = es.sortedBy { it.t }, endedAt = ss.last().t, stoppedReason = "The phone closed the app during the test – report recovered",
+                    notes = base.notes + "The phone closed the app during the test. This report covers the part until ${Ux.time(ss.last().t)}; video totals and burst speeds are not included")
+                writeOutputs(run.copy(summary = MeshAnalyzer.summarize(run, gws, ins, VideoKpi(), emptyList())), dir)
+            }
+            f.delete()
+        }
+    }
+
+    private fun writeOutputs(run: MeshRun, runDir: File): MeshRunInfo {
         val base = "MESH_${run.config.topology}_${run.deviceName.replace(Regex("[^A-Za-z0-9]+"), "-")}_${run.runId.removePrefix("MESH-")}"
         val pdf = MeshReport.build(run)
         val ev = MeshExport.eventsCsv(run); val sm = MeshExport.samplesCsv(run)
@@ -300,11 +341,11 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
 
     // ================================================================= loops
     private suspend fun sampler() {
-        var lastRx = TrafficStats.getTotalRxBytes(); var lastTx = TrafficStats.getTotalTxBytes(); var lastT = System.currentTimeMillis()
+        var (lastRx, lastTx) = link.wifiBytes(); var lastT = System.currentTimeMillis()
         var lastGw = 0L; var lastIn = 0L
         while (scope.isActive && _live.value.running) {
             val now = System.currentTimeMillis()
-            val rx = TrafficStats.getTotalRxBytes(); val tx = TrafficStats.getTotalTxBytes()
+            val (rx, tx) = link.wifiBytes()
             val dt = (now - lastT).coerceAtLeast(1)
             val rxK = ((rx - lastRx) * 8 / dt).toInt().coerceAtLeast(0); val txK = ((tx - lastTx) * 8 / dt).toInt().coerceAtLeast(0)
             lastRx = rx; lastTx = tx; lastT = now
@@ -337,11 +378,11 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
         while (scope.isActive && _live.value.running) {
             delay(2000)
             val now = System.currentTimeMillis()
-            val gws = synchronized(gw) { ArrayList(gw) }
+            val gws = synchronized(gw) { gw.takeLast(600) }          // only recent steers are graded here
             synchronized(events) {
                 for (i in events.indices) {
                     val e = events[i]
-                    if (e.interruptMs == null && e.grade.isBlank() && now - e.t > 7000) events[i] = MeshEvents.gradeSteer(e, gws, cfg.gatewayProbeMs).let { if (it.grade.isBlank()) it.copy(grade = "INFO") else it }
+                    if (e.interruptMs == null && e.grade.isBlank() && now - e.t > 8000) events[i] = MeshEvents.gradeSteer(e, gws, cfg.gatewayProbeMs).let { if (it.grade.isBlank()) it.copy(grade = "INFO") else it }
                 }
             }
             publishCounts()
@@ -471,73 +512,4 @@ class MeshEngine(private val app: Context, private val link: WifiLink, private v
     private val idxSer = ListSerializer(MeshRunInfo.serializer())
     private fun loadIndex(): List<MeshRunInfo> = runCatching { Proto.json.decodeFromString(idxSer, File(root, "index.json").readText()) }.getOrNull() ?: emptyList()
     private fun saveIndex(l: List<MeshRunInfo>) { File(root, "index.json").writeText(Proto.json.encodeToString(idxSer, l)); _runs.value = l }
-}
-
-/** ICMP echo every [intervalMs] to a target, bound to the Wi-Fi network (same method as Test 5's gateway prober). */
-class IcmpProber(private val name: String, private val link: WifiLink, private val target: () -> String, private val intervalMs: Int, private val onProbe: (UxProbe) -> Unit) {
-    @Volatile private var on = false
-    private var thread: Thread? = null
-
-    fun stop() { on = false; thread?.join(1500) }
-
-    fun start() {
-        on = true
-        thread = Thread({
-            val interval = intervalMs.coerceIn(50, 5000)
-            var fd: FileDescriptor? = null; var boundTo: Any? = null; var addr: InetAddress? = null; var addrFor = ""
-            val id = Random().nextInt(0xffff); var seq = 0
-            val buf = ByteArray(1024)
-            while (on) {
-                val t0 = System.currentTimeMillis(); val n0 = System.nanoTime()
-                var rtt: Float? = null
-                try {
-                    val tg = target()
-                    if (tg != addrFor) { addr = tg.takeIf { it.isNotBlank() }?.let { InetAddress.getByName(it) }; addrFor = tg; fd?.let { runCatching { Os.close(it) } }; fd = null }
-                    val net = link.network
-                    if (fd == null || boundTo != net) {
-                        fd?.let { runCatching { Os.close(it) } }
-                        val t = addr
-                        fd = if (t == null) null else Os.socket(if (t is Inet6Address) OsConstants.AF_INET6 else OsConstants.AF_INET, OsConstants.SOCK_DGRAM,
-                            if (t is Inet6Address) OsConstants.IPPROTO_ICMPV6 else OsConstants.IPPROTO_ICMP).also { s -> net?.bindSocket(s) }
-                        boundTo = net
-                    }
-                    val s = fd; val t = addr
-                    if (s != null && t != null) {
-                        seq = (seq + 1) and 0xffff
-                        val v6 = t is Inet6Address
-                        val pkt = ByteArray(8 + 32)
-                        pkt[0] = (if (v6) 128 else 8).toByte(); pkt[4] = (id shr 8).toByte(); pkt[5] = id.toByte(); pkt[6] = (seq shr 8).toByte(); pkt[7] = seq.toByte()
-                        if (!v6) { val c = checksum(pkt); pkt[2] = (c shr 8).toByte(); pkt[3] = c.toByte() }
-                        Os.sendto(s, pkt, 0, pkt.size, 0, t, 0)
-                        val by = n0 + interval * 1_000_000L
-                        while (true) {
-                            val left = ((by - System.nanoTime()) / 1_000_000L).toInt(); if (left <= 0) break
-                            val pfd = StructPollfd().apply { this.fd = s; events = OsConstants.POLLIN.toShort() }
-                            if (Os.poll(arrayOf(pfd), left) <= 0) break
-                            val r = Os.recvfrom(s, buf, 0, buf.size, 0, null)
-                            if (r >= 8 && (buf[0].toInt() and 0xff).let { it == 0 || it == 129 } && (((buf[6].toInt() and 0xff) shl 8) or (buf[7].toInt() and 0xff)) == seq) {
-                                rtt = (System.nanoTime() - n0) / 1_000_000f; break
-                            }
-                        }
-                    }
-                } catch (ignored: ErrnoException) {
-                    fd?.let { runCatching { Os.close(it) } }; fd = null
-                } catch (ignored: Exception) {
-                    fd?.let { runCatching { Os.close(it) } }; fd = null
-                }
-                onProbe(UxProbe(t0, rtt))
-                val rest = interval - (System.nanoTime() - n0) / 1_000_000L
-                if (rest > 0) try { Thread.sleep(rest) } catch (ignored: InterruptedException) { break }
-            }
-            fd?.let { runCatching { Os.close(it) } }
-        }, "mesh-prober-$name").apply { isDaemon = true; start() }
-    }
-
-    private fun checksum(b: ByteArray): Int {
-        var s = 0; var i = 0
-        while (i < b.size - 1) { s += ((b[i].toInt() and 0xff) shl 8) or (b[i + 1].toInt() and 0xff); i += 2 }
-        if (i < b.size) s += (b[i].toInt() and 0xff) shl 8
-        while (s shr 16 != 0) s = (s and 0xffff) + (s shr 16)
-        return s.inv() and 0xffff
-    }
 }

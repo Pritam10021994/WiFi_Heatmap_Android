@@ -119,6 +119,8 @@ object CdImport {
                 ipv4Target = its.firstNotNullOfOrNull { it.ping4?.target?.takeIf { t -> t.isNotBlank() } } ?: CdConfig().ipv4Target,
                 ipv6Target = its.firstNotNullOfOrNull { it.ping6?.target?.takeIf { t -> t.isNotBlank() } } ?: CdConfig().ipv6Target,
                 pingCount = its.firstNotNullOfOrNull { it.ping4?.sent?.takeIf { s -> s > 0 } } ?: CdConfig().pingCount,
+                // files of the laptop script and of app versions before 1.8.0 passed with a single reply: keep the rule they were made with
+                maxPingLossPct = if (its.any { it.passed && listOfNotNull(it.ping4, it.ping6).any { p -> !p.within(CdConfig().maxPingLossPct) } }) 99 else CdConfig().maxPingLossPct,
             )
             val b0 = its.firstOrNull()?.link ?: WifiBrief()
             CdRun(

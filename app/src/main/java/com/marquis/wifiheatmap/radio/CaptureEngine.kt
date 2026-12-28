@@ -51,13 +51,20 @@ class CaptureEngine(private val wifi: WifiReader, private val cell: CellularRead
             return 10 * log10(mw)
         }
 
+        const val MIN_SHARE = 0.8
+
         fun summarize(
             base: MeasurementPoint,
-            samples: List<RssiSample>,
+            all: List<RssiSample>,
             cell: CellSnapshot?,
             ontBssid: String,
+            planned: Int = 0,
         ): MeasurementPoint {
-            if (samples.isEmpty()) return base.copy(captured = false, sampleCount = 0)
+            // Wi-Fi was away for part of the time: the few samples left do not describe this point
+            if (all.isEmpty() || all.size < planned * MIN_SHARE) return base.copy(captured = false, sampleCount = all.size)
+            // after a roam during the capture, only the samples of the AP used most count; two APs must not be averaged
+            val main = all.filter { it.bssid.isNotEmpty() }.groupingBy { it.bssid }.eachCount().maxByOrNull { it.value }?.key ?: ""
+            val samples = all.filter { it.bssid.isEmpty() || it.bssid == main }
             val r = samples.map { it.rssi }
             val sorted = r.sorted()
             val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2].toDouble()
@@ -65,7 +72,7 @@ class CaptureEngine(private val wifi: WifiReader, private val cell: CellularRead
             val mean = r.average()
             val sd = sqrt(r.sumOf { (it - mean) * (it - mean) } / r.size)
             val freq = samples.groupingBy { it.frequencyMhz }.eachCount().maxByOrNull { it.value }?.key ?: 0
-            val bssid = samples.filter { it.bssid.isNotEmpty() }.groupingBy { it.bssid }.eachCount().maxByOrNull { it.value }?.key ?: ""
+            val bssid = main
             val roamed = ontBssid.isNotEmpty() && bssid.isNotEmpty() && !bssid.equals(ontBssid, true)
             return base.copy(
                 captured = true,

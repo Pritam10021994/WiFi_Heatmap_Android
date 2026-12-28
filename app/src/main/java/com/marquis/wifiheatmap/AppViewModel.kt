@@ -377,8 +377,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val s = _current.value ?: return@launch
             val base = s.points.firstOrNull { it.index == idx } ?: return@launch
-            var updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid)
-            if (!updated.captured) toast("No Wi-Fi samples – connect the phone to the ONT SSID")
+            var updated = CaptureEngine.summarize(base, samples, servingCell, s.ont.bssid, planned = secs)
+            if (!updated.captured) toast(if (samples.isEmpty()) "No Wi-Fi samples – connect the phone to the ONT SSID" else "Wi-Fi was lost during the capture (${samples.size} of $secs samples) – measure point $idx again")
+            else if (updated.sampleCount < samples.size) toast("Point $idx: the phone changed AP during the capture – only the main AP is used, better measure again")
             else if (updated.roamed) toast("Point $idx: phone was on a different BSSID (${updated.bssid})")
 
             // ---- Test Case 2: throughput at the same point

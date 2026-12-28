@@ -103,6 +103,7 @@ fun MeshScreen(vm: AppViewModel, onBack: () -> Unit) {
         LazyColumn(Modifier.padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (live.running) item { MeshLiveCard(live, cfg, onMark = { eng.mark() }, onStop = { eng.stop("Stopped in the app") { i -> i?.let { vm.toast("Saved: ${it.verdict} – PDF + CSV in Download") } } }) }
 
+            if (!live.running) item { PreflightCard(com.marquis.wifitest.protocol.Preflight.MESH) }
             // ------------------------------------------------------------ STEP 1 – topology + hub
             item {
                 SectionCard(title = "STEP 1 · TOPOLOGY & LAB PC HUB") {

@@ -53,6 +53,10 @@ data class CdConfig(
     val pingRefusedAsReached: Boolean = true,
     /** Resolve host names over the Wi-Fi DNS; OFF = targets must be IP addresses (DNS never involved). */
     val pingResolveNames: Boolean = true,
+    /** A ping series passes only when its loss is at most this (and at least one reply came). */
+    val maxPingLossPct: Int = 20,
+    /** Stop after this many failed iterations in a row, so the ONT stays in the failed state for debugging; 0 = never. */
+    val stopAfterFails: Int = 0,
 ) {
     val pingV4: Boolean get() = pingIpVersion != "IPV6"
     val pingV6: Boolean get() = pingIpVersion != "IPV4"
@@ -93,13 +97,16 @@ data class CdConfig(
         pingTtl = pingTtl.coerceIn(0, 255),
         pingDf = pingDf.takeIf { it in listOf("DONT", "DO", "WANT") } ?: "DONT",
         pingPort = pingPort.coerceIn(0, 65_535),
+        maxPingLossPct = maxPingLossPct.coerceIn(0, 99),
+        stopAfterFails = stopAfterFails.coerceIn(0, 1000),
     )
 
     fun describe(): String =
         "OFF ${offSeconds}s · ${if (iterations == 0) "∞" else iterations.toString()} iter · gap ${gapSeconds}s · " +
             "connect ≤${connectTimeoutSec}s · IP ≤${ipTimeoutSec}s · wait ${prePingDelaySec}s · " +
             "ping ${listOfNotNull(ipv4Target.takeIf { pingV4 }, ipv6Target.takeIf { pingV6 }).joinToString(" → gap ${pingGapSec}s → ")} · " +
-            pingDescribe() +
+            pingDescribe() + " · loss ≤$maxPingLossPct%" +
+            (if (stopAfterFails > 0) " · stop after $stopAfterFails fails in a row" else "") +
             (if (requireIpv6) "" else " · IPv6 optional")
 }
 
@@ -156,6 +163,7 @@ data class PingStats(
     val rtts: List<Double> = emptyList(),
 ) {
     val ok: Boolean get() = received > 0
+    fun within(maxLossPct: Int): Boolean = received > 0 && lossPct <= maxLossPct
 
     companion object {
         fun from(target: String, method: String, rtts: List<Double?>, firstReplyMs: Long?, totalMs: Long, error: String = ""): PingStats {
@@ -338,10 +346,9 @@ data class CdEvents(
 )
 
 /**
- * Event ratios for the report. A ping event PASSES when at least one echo reply came back
- * (loss % is reported separately); an address event passes when the address was assigned in time.
+ * Event ratios for the report. A ping event PASSES when its loss is within [maxLossPct]; an address event passes when the address was assigned in time.
  */
-fun List<CdIteration>.events(): CdEvents {
+fun List<CdIteration>.events(maxLossPct: Int): CdEvents {
     fun ratio(f: (CdIteration) -> Boolean?): EventRatio {
         var p = 0; var x = 0; var n = 0
         forEach { when (f(it)) { true -> p++; false -> x++; null -> n++ } }
@@ -351,9 +358,9 @@ fun List<CdIteration>.events(): CdEvents {
         iterations = size,
         connect = ratio { if (it.failStage == CdStage.WIFI_OFF) null else it.connectMs != null },
         ipv4 = ratio { if (it.connectMs == null) null else it.ipv4Ms != null },
-        ping4 = ratio { it.ping4?.let { p -> p.received > 0 } },
+        ping4 = ratio { it.ping4?.within(maxLossPct) },
         ipv6 = ratio { if (it.connectMs == null) null else it.ipv6Ms != null },
-        ping6 = ratio { it.ping6?.let { p -> p.received > 0 } },
+        ping6 = ratio { it.ping6?.within(maxLossPct) },
         overall = ratio { it.passed },
     )
 }

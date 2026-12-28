@@ -44,6 +44,15 @@ class BootTest {
         assertFalse(r.iterations[3].passed)
     }
 
+    @Test fun tooMuchPingLossFails() {
+        val it0 = run().iterations.first()
+        fun with(got: Int, limit: Int = 20) = Boot.evaluate(it0.copy(media = listOf(it0.media.first().copy(ping4 = ps(10, got, 12.0, "8.8.8.8")))), BootConfig(maxPingLossPct = limit), "192.168.1.1").media.first()
+        assertTrue(with(8).passed)
+        assertFalse(with(7).passed); assertEquals("PING4", with(7).failStage)
+        assertTrue(with(7, limit = 30).passed)
+        assertFalse(with(0, limit = 99).passed)
+    }
+
     @Test fun csvMatchesLaptopColumns() {
         val r = run()
         val ps = System.getProperty("ps.headers")?.let { java.io.File(it).readLines() }

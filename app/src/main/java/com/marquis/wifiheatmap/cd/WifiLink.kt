@@ -11,10 +11,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import android.net.NetworkRequest
+import android.net.TrafficStats
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.marquis.wifiheatmap.radio.WifiMath
@@ -139,6 +141,25 @@ class WifiLink(context: Context) {
      */
     fun linkState(i: WifiInfo? = info()): LinkState =
         LinkState.of(isEnabled(), i?.supplicantState?.name, i?.bssid, i?.frequency ?: 0, network != null)
+
+    fun isDefaultNetwork(): Boolean = network != null && cm.activeNetwork == network
+
+    @Volatile private var wifiIf = "wlan0"
+    /** (received, sent) bytes over Wi-Fi only; before Android 12 everything except mobile data. */
+    fun wifiBytes(): Pair<Long, Long> {
+        linkProps?.interfaceName?.let { wifiIf = it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val rx = TrafficStats.getRxBytes(wifiIf); val tx = TrafficStats.getTxBytes(wifiIf)
+            if (rx >= 0 && tx >= 0) return rx to tx
+        }
+        return (TrafficStats.getTotalRxBytes() - TrafficStats.getMobileRxBytes()) to (TrafficStats.getTotalTxBytes() - TrafficStats.getMobileTxBytes())
+    }
+
+    /** When (wall clock) Android last received a beacon of each AP. */
+    fun heard(): List<Pair<String, Long>> = runCatching {
+        val boot = System.currentTimeMillis() - SystemClock.elapsedRealtime()
+        wm.scanResults.map { it.BSSID.orEmpty() to boot + it.timestamp / 1000 }
+    }.getOrDefault(emptyList())
 
     fun screenOn(): Boolean = pm.isInteractive
 
