@@ -361,6 +361,47 @@ class ReportAndSpeedtestTest {
         assertEquals("RC-L2-CLIENTLIMIT", RootCauseAnalyzer.classify(phoneRun("x", "13 (API 33)", listOf(it)), it)!!.code)
     }
 
+    // Test 3 negative plan, case 1 (2026-12-24): wrong Wi-Fi password was reported as RC-L2-ASSOC-REJECT
+    @Test fun rootCauseWrongPasswordBeatsAssociationReject() {
+        val lines = listOf(
+            "12-24 13:10:01.000  1  2 I wpa_supplicant: wlan0: CTRL-EVENT-ASSOC-REJECT bssid=aa:bb:cc:dd:ee:ff status_code=1",
+            "12-24 13:10:01.200  1  2 I wpa_supplicant: wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"ONT\" auth_failures=1 duration=10 reason=WRONG_KEY",
+        )
+        val d = LowerLayerLog.decode(lines, stage = "CONNECT")
+        assertTrue(d.cause, d.cause.contains("WRONG_KEY"))
+        val run = phoneRun("x", "14 (API 34)", emptyList())
+        fun itn(cause: String, log: List<String>) = CdIteration(1, 1, passed = false, failStage = CdStage.CONNECT,
+            reason = "Association rejected/timed out ×3 – ONT client limit reached, MAC filter/ACL, band steering or weak signal", logCause = cause, logLines = log)
+        assertEquals("RC-L2-HANDSHAKE", RootCauseAnalyzer.classify(run, itn(d.cause, d.lines))!!.code)
+        // runs saved by older versions: decoded cause says "association rejected", the kept log still has the key error
+        val old = itn("802.11 association rejected by AP – status 1: unspecified failure", lines)
+        assertEquals("RC-L2-HANDSHAKE", RootCauseAnalyzer.classify(run, old)!!.code)
+        assertEquals("High", RootCauseAnalyzer.classify(run, old)!!.confidence)
+        // Android's own wrong-password disable counts too
+        assertEquals("RC-L2-HANDSHAKE", RootCauseAnalyzer.classify(run, itn("Android disabled the network: DISABLED_BY_WRONG_PASSWORD (wrong password)", emptyList()))!!.code)
+        // a real reject (MAC filter) with no key error stays an association reject
+        assertEquals("RC-L2-ASSOC-REJECT", RootCauseAnalyzer.classify(run, itn("802.11 association rejected by AP – status 1: unspecified failure", lines.take(1)))!!.code)
+    }
+
+    // Test 3 negative plan, case 21 (2026-12-24): WAN down was reported as RC-L3-V6-NO-RA
+    @Test fun rootCauseWanDownBeatsMissingIpv6() {
+        val dnsLine = "12-24 13:20:05.000  1  2 D resolv  : send_dg: server rejected query: Code: rcode = 5(Server Rejection)"
+        assertTrue(LowerLayerLog.decode(listOf(dnsLine), stage = "IPV6").cause.contains("WAN down"))
+        val run = phoneRun("x", "14 (API 34)", emptyList())
+        fun itn(validated: Long?, log: List<String>, p4reason: String) = CdIteration(1, 1, passed = false, failStage = CdStage.IPV6,
+            reason = "Only link-local IPv6 (fe80::) – ONT sent no usable Router Advertisement", connectMs = 3000, ipv4Ms = 3500, validatedMs = validated,
+            link = WifiBrief(ipv4 = "192.168.1.20", ipv6 = listOf("fe80::1"), gateway = "192.168.1.1"),
+            ping4 = PingStats("8.8.8.8", 5, 0, 100.0, totalMs = 5000, reason = p4reason), logLines = log)
+        val noNet = "No IPv4 ping replies and Android reports NO INTERNET – ONT WAN/PPPoE down, NAT/firewall or upstream outage"
+        val a = RootCauseAnalyzer.classify(run, itn(null, listOf(dnsLine), noNet))!!
+        assertEquals("RC-WAN-DOWN", a.code)
+        assertEquals("High", a.confidence)
+        assertTrue(a.detail, a.detail.contains("IPv6 failed first"))
+        assertEquals("Medium", RootCauseAnalyzer.classify(run, itn(null, emptyList(), noNet))!!.confidence)
+        // internet validated: the IPv6 problem is real
+        assertEquals("RC-L3-V6-NO-RA", RootCauseAnalyzer.classify(run, itn(4000, emptyList(), ""))!!.code)
+    }
+
     @Test fun csvRoundTripKeepsRootCauses() {
         val run = phoneRun("Moto g57", "17 (API 37)", listOf(v6NoRoute(1), netLost(2, ""), pass(3)))
         val back = CdImport.runs(CdExport.runCsv(run)).single()
