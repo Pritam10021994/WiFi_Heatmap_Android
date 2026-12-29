@@ -35,7 +35,7 @@ param(
     [int]$BeforeSec = 3
 )
 $ErrorActionPreference = 'Stop'
-$AnalyzerVersion = '1.0.0'
+$AnalyzerVersion = '1.0.1'
 $INV = [Globalization.CultureInfo]::InvariantCulture
 . (Join-Path $PSScriptRoot 'Pcap_Tools.ps1')
 
@@ -54,6 +54,11 @@ function ToMs([string]$s, [string]$dateHint = '') {
     if ([datetime]::TryParseExact($s.Trim(), $fmts, $INV, 0, [ref]$d)) { return [long]([DateTimeOffset]$d).ToUnixTimeMilliseconds() }
     if ($dateHint -and [datetime]::TryParseExact(($dateHint + ' ' + $s.Trim()), $fmts, $INV, 0, [ref]$d)) { return [long]([DateTimeOffset]$d).ToUnixTimeMilliseconds() }
     0
+}
+function Native([string]$exe, [string[]]$argv) {
+    # Windows PowerShell 5.1 turns a native tool's stderr into an error record; with 'Stop' that aborts the script.
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $o = & $exe @argv 2>$null; @($o | Where-Object { $_ -is [string] }) } catch { @() } finally { $ErrorActionPreference = $old }
 }
 function P($o, [string]$n) { if ($null -eq $o) { return $null }; $p = $o.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } }
 function L([object]$v) { if ($null -eq $v -or "$v" -eq '') { 0 } else { [long][double]$v } }
@@ -163,13 +168,13 @@ Say "=== Packet root cause - $test $runId ($($WINS.Count) iteration rows, analys
 if ($analyse.Count -eq 0) { Say 'Nothing to analyse: every iteration passed (use -All to analyse passed ones too).' 'Green'; return }
 
 # ------------------------------------------------------------------------------------------------ capture files
-$files = @(Get-ChildItem -LiteralPath $PcapDir -Recurse -File -Include '*.pcapng', '*.pcap' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$OutDir*" })
+$files = @(Get-ChildItem -LiteralPath $PcapDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.pcapng', '.pcap', '.cap') -and $_.FullName -notlike "$OutDir*" -and $_.Name -notlike '.part*' })
 if ($files.Count -eq 0) { throw "No .pcapng / .pcap files under $PcapDir" }
 $caps = foreach ($f in $files) {
     $med = if ($f.Name -match '^(ETH|WIFI)_') { $Matches[1] } else { '*' }
     $a = 0.0; $e = 0.0
     try {
-        $o = & $ws.Capinfos -T -r -a -e -S $f.FullName 2>$null
+        $o = Native $ws.Capinfos @('-T', '-r', '-a', '-e', '-S', $f.FullName)
         $parts = (@($o) | Select-Object -Last 1) -split "`t"
         if ($parts.Count -ge 3) { $a = [double]::Parse($parts[1], $INV) * 1000; $e = [double]::Parse($parts[2], $INV) * 1000 }
     } catch { }
@@ -192,7 +197,7 @@ $WANT = [ordered]@{
     eapol = 'eapol.type'; msgnr = 'wlan_rsna_eapol.keydes.msgnr'; sni = 'tls.handshake.extensions_server_name'
 }
 $known = @{}
-try { foreach ($ln in (& $ws.Tshark -G fields 2>$null)) { $p = $ln.Split("`t"); if ($p.Count -ge 3 -and $p[0] -eq 'F') { $known[$p[2]] = 1 } } } catch { }
+try { foreach ($ln in (Native $ws.Tshark @('-G', 'fields'))) { $p = $ln.Split("`t"); if ($p.Count -ge 3 -and $p[0] -eq 'F') { $known[$p[2]] = 1 } } } catch { }
 $FIELDS = [ordered]@{}; foreach ($k in $WANT.Keys) { if ($known.Count -eq 0 -or $known.ContainsKey($WANT[$k])) { $FIELDS[$k] = $WANT[$k] } }
 $C = @{}; $ix = 0; foreach ($k in $FIELDS.Keys) { $C[$k] = $ix; $ix++ }
 $DFILTER = 'dhcp || dhcpv6 || arp || icmp || icmpv6 || dns || eapol || http.request || http.response || (tcp.flags.syn == 1) || (tcp.flags.reset == 1) || (tls.handshake.type == 1)'
@@ -206,7 +211,7 @@ $n = 0
 foreach ($cf in $need) {
     $n++
     Write-Host ("  tshark [{0}/{1}] {2} ({3:N0} MB)" -f $n, $need.Count, $cf.Name, ($cf.Size / 1MB)) -ForegroundColor DarkGray
-    $out = & $ws.Tshark -r $cf.Path -n -Y $DFILTER -T fields -E separator=/t -E occurrence=f -E quote=n @fargs 2>$null
+    $out = Native $ws.Tshark (@('-r', $cf.Path, '-n', '-Y', $DFILTER, '-T', 'fields', '-E', 'separator=/t', '-E', 'occurrence=f', '-E', 'quote=n') + $fargs)
     if (-not $PK.ContainsKey($cf.Medium)) { $PK[$cf.Medium] = New-Object Collections.Generic.List[object]; }
     foreach ($ln in @($out)) {
         if (-not $ln) { continue }
@@ -466,9 +471,9 @@ if ($cut.Count -and (Test-Path -LiteralPath $ws.Editcap)) {
         $a = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$w.From).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss', $INV)
         $b = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$w.To + 1000).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss', $INV)
         $parts = @(); $j = 0
-        foreach ($s in $srcs) { $j++; $tmp = Join-Path $OutDir (".part{0}_{1}.pcapng" -f $j, [guid]::NewGuid().ToString('N').Substring(0, 6)); & $ws.Editcap -A $a -B $b $s.Path $tmp 2>$null | Out-Null; if (Test-Path -LiteralPath $tmp) { $parts += $tmp } }
+        foreach ($s in $srcs) { $j++; $tmp = Join-Path $OutDir (".part{0}_{1}.pcapng" -f $j, [guid]::NewGuid().ToString('N').Substring(0, 6)); [void](Native $ws.Editcap @('-A', $a, '-B', $b, $s.Path, $tmp)); if (Test-Path -LiteralPath $tmp) { $parts += $tmp } }
         if ($parts.Count -eq 1) { Move-Item -LiteralPath $parts[0] -Destination $outF -Force }
-        elseif ($parts.Count -gt 1) { & $ws.Mergecap -w $outF @parts 2>$null | Out-Null; $parts | ForEach-Object { Remove-Item -LiteralPath $_ -ErrorAction SilentlyContinue } }
+        elseif ($parts.Count -gt 1) { [void](Native $ws.Mergecap (@('-w', $outF) + $parts)); $parts | ForEach-Object { Remove-Item -LiteralPath $_ -ErrorAction SilentlyContinue } }
         if ($res -and (Test-Path -LiteralPath $outF)) { $res.'Iteration pcap' = $name }
     }
 }
