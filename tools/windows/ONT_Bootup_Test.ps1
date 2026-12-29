@@ -69,7 +69,11 @@ param(
 $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $INV = [Globalization.CultureInfo]::InvariantCulture
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.3.0'
+# 1.0.0  first laptop kit (Ethernet + Wi-Fi)
+# 1.1.0  no ONT Telnet/SSH/GUI login, iterations prompt (default 10)
+# 1.2.0  T0 = laptop detects the ONT ON (first link-up / Wi-Fi association), no marker file
+# 1.3.0  IPv4 time = DHCPACK when Windows re-applies its cached lease; stale pre-outage NCSI ignored
 $IsWin = ($env:OS -eq 'Windows_NT')
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'results' }
 
@@ -939,7 +943,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Say 'Note: not running as Administrator – Windows event-log root causes may be incomplete (use Run_Test4.bat).' 'Yellow' }
 function Ask([string]$q, $def) { $a = Read-Host "$q [$def]"; if ([string]::IsNullOrWhiteSpace($a)) { $def } else { $a.Trim() } }
 
-Say '=== Test Case 4 – ONT boot-up cycle (Windows) ===' 'Cyan'
+Say "=== Test Case 4 – ONT boot-up cycle (Windows)  v$ScriptVersion ===" 'Cyan'
 Say 'The ONT power cycles come from your PDU power script – this window only watches and measures.' 'DarkGray'
 while ($Iterations -le 0) {
     $a = Read-Host 'How many ONT boot-ups (iterations) should be captured? [Enter = 10]'
