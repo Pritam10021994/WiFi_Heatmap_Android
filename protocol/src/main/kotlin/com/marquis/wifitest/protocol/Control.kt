@@ -173,7 +173,7 @@ class LineConnection(val socket: Socket) : Closeable {
             writer.write("\n")
             writer.flush()
             true
-        } catch (e: IOException) {
+        } catch (e: Exception) {   // IOException, or a RuntimeException such as NetworkOnMainThreadException
             close()
             false
         }

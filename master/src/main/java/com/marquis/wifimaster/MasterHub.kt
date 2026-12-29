@@ -127,6 +127,9 @@ class MasterHub private constructor(private val app: Context) {
     private val runsDir = File(app.filesDir, "master_runs").apply { mkdirs() }
     private val runIndex = ConcurrentHashMap<String, CdRun>()
     private val ts = SimpleDateFormat("HH:mm:ss", Locale.US)
+    /** All UI-triggered socket writes go through here: Android kills the app on network I/O from the main thread. */
+    private val tx = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "master-tx").apply { isDaemon = true } }
+    private fun io(block: () -> Unit) { tx.execute { runCatching(block).onFailure { log("send error: ${it.javaClass.simpleName} ${it.message.orEmpty()}") } } }
 
     init {
         (runsDir.listFiles() ?: emptyArray()).mapNotNull { Proto.decodeRun(it.readText()) }.forEach { runIndex[key(it.runId, it.deviceId)] = it }
@@ -304,10 +307,14 @@ class MasterHub private constructor(private val app: Context) {
     }
 
     /** Asks every phone in [runs] (that is online) to send its log again. */
-    fun requestLogs(runs: List<CdRun>): Int = runs.count { r ->
-        val ok = peers[r.deviceId]?.send(CmdGetLog(r.runId)) == true
-        if (ok) _logs.update { it + (key(r.runId, r.deviceId) to "requested") }
-        ok
+    fun requestLogs(runs: List<CdRun>): Int {
+        val online = runs.filter { peers[it.deviceId] != null }
+        io {
+            online.forEach { r ->
+                if (peers[r.deviceId]?.send(CmdGetLog(r.runId)) == true) _logs.update { it + (key(r.runId, r.deviceId) to "requested") }
+            }
+        }
+        return online.size
     }
 
     /** Runs rebuilt from CSV files (tester or Master exports, also after Excel). Returns how many were added. */
@@ -366,16 +373,15 @@ class MasterHub private constructor(private val app: Context) {
         is CmdStart -> "Start"; is CmdStop -> "Stop"; is CmdWifiOff -> "Wi-Fi OFF ${m.seconds}s"; is CmdIdentify -> "Identify"; else -> "command"
     }
 
-    /** Sends now, or queues for delivery when the slave reconnects (only the latest command is kept). */
-    private fun send(deviceId: String, m: Msg, queueIfOffline: Boolean = true): Boolean {
+    /** Sends on the background tx thread, or queues for delivery when the slave reconnects (only the latest command is kept). */
+    private fun send(deviceId: String, m: Msg, queueIfOffline: Boolean = true) = io {
         val p = peers[deviceId]
-        if (p != null && p.send(m)) { log("→ ${name(deviceId)}: ${cmdName(m)}"); return true }
+        if (p != null && p.send(m)) { log("→ ${name(deviceId)}: ${cmdName(m)}"); return@io }
         if (queueIfOffline) {
             queued[deviceId] = m
             _devices.update { mm -> mm[deviceId]?.let { mm + (deviceId to it.copy(queued = cmdName(m))) } ?: mm }
             log("… ${name(deviceId)} offline – ${cmdName(m)} queued")
-        }
-        return false
+        } else log("✗ ${name(deviceId)} offline – ${cmdName(m)} not sent")
     }
 
     fun startTest(ids: List<String>, config: CdConfig): String {
