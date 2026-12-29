@@ -35,7 +35,7 @@ param(
     [int]$BeforeSec = 3
 )
 $ErrorActionPreference = 'Stop'
-$AnalyzerVersion = '1.0.1'
+$AnalyzerVersion = '1.0.2'
 $INV = [Globalization.CultureInfo]::InvariantCulture
 . (Join-Path $PSScriptRoot 'Pcap_Tools.ps1')
 
@@ -65,12 +65,19 @@ function L([object]$v) { if ($null -eq $v -or "$v" -eq '') { 0 } else { [long][d
 
 # ------------------------------------------------------------------------------------------------ inputs
 if ($RunDir) {
-    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
+    $RunDir = (Resolve-Path -LiteralPath $RunDir.Trim('"', ' ')).Path.TrimEnd('\', '/')
+    # the pcap\ or pcap_analysis\ subfolder (or any folder below the run) was given: walk up to the folder that holds the test result
+    $probe = $RunDir
+    for ($up = 0; $up -lt 3 -and $probe; $up++) {
+        if (@(Get-ChildItem -LiteralPath $probe -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.json', '.csv') -and $_.Name -notmatch '^(progress|rootcause)' }).Count) { break }
+        $probe = Split-Path $probe
+    }
+    if ($probe -and $probe -ne $RunDir) { Write-Host "Using the run folder $probe" -ForegroundColor DarkGray; $RunDir = $probe }
     if (-not $Json) { $j = Get-ChildItem -LiteralPath $RunDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^(progress|wlan)' } | Sort-Object Length -Descending | Select-Object -First 1; if ($j) { $Json = $j.FullName } }
-    if (-not $Json -and -not $Csv) { $cc = Get-ChildItem -LiteralPath $RunDir -Filter '*.csv' -File | Where-Object { $_.Name -notmatch '^progress' } | Select-Object -First 1; if ($cc) { $Csv = $cc.FullName } }
+    if (-not $Json -and -not $Csv) { $cc = Get-ChildItem -LiteralPath $RunDir -Filter '*.csv' -File | Where-Object { $_.Name -notmatch '^(progress|rootcause)' } | Select-Object -First 1; if ($cc) { $Csv = $cc.FullName } }
     if (-not $PcapDir) { $PcapDir = $RunDir }
 }
-if (-not $Json -and -not $Csv) { throw 'Give -RunDir <test result folder>, or -Json / -Csv plus -PcapDir.' }
+if (-not $Json -and -not $Csv) { throw "No Test 3 / Test 4 result (.json / .csv) found in '$RunDir'. Give the run folder (DEVICE_CD-... or DEVICE_BOOT-...), the one that contains the pcap folder." }
 if (-not $PcapDir) { $PcapDir = Split-Path $(if ($Json) { $Json } else { $Csv }) }
 $baseDir = if ($RunDir) { $RunDir } else { Split-Path $(if ($Json) { $Json } else { $Csv }) }
 if (-not $OutDir) { $OutDir = Join-Path $baseDir 'pcap_analysis' }
