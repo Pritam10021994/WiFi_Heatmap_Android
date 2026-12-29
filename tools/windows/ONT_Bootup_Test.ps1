@@ -62,18 +62,23 @@ param(
     [string]$DeviceName = $env:COMPUTERNAME,
     [string]$OutDir = '',
     [switch]$NoPdf,
+    [switch]$Capture,                      # Wireshark capture on the measured adapters + packet root cause at the end
+    [switch]$NoCapture,
+    [int]$SnapLen = 1024,                  # bytes kept per packet (0 = full packets)
     [string]$Browser = '',
     [switch]$Demo
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Pcap_Tools.ps1')
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $INV = [Globalization.CultureInfo]::InvariantCulture
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 # 1.0.0  first laptop kit (Ethernet + Wi-Fi)
 # 1.1.0  no ONT Telnet/SSH/GUI login, iterations prompt (default 10)
 # 1.2.0  T0 = laptop detects the ONT ON (first link-up / Wi-Fi association), no marker file
 # 1.3.0  IPv4 time = DHCPACK when Windows re-applies its cached lease; stale pre-outage NCSI ignored
+# 1.4.0  optional Wireshark capture per adapter + packet root cause report (PCAP_RootCause.ps1)
 $IsWin = ($env:OS -eq 'Windows_NT')
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'results' }
 
@@ -965,6 +970,11 @@ if ($interactive -and $script:Med.ContainsKey('WIFI') -and $script:Med.ContainsK
     $def = Ternary ($ws.up -and (SameSubnet24 $ws.v4 $OntIp) -and $ws.v4) 'y' 'n'
     if ((Ask "Also measure the laptop Wi-Fi ($($script:Med.WIFI.name))? y/n" $def) -notmatch '^[yY]') { $script:Med.Remove('WIFI'); Say '  laptop Wi-Fi not measured (Ethernet only)' 'DarkGray' }
 }
+$doPcap = $Capture -and -not $NoCapture
+if ($interactive -and -not $NoCapture) {
+    if (Find-Wireshark) { $doPcap = ((Ask 'Wireshark packet capture + packet root cause? y/n' 'y') -match '^[yY]') }
+    else { Say '  (Wireshark not installed - install it with Npcap to get the packet root cause report)' 'DarkGray' }
+}
 if ($interactive) {
     $OntIp = Ask 'ONT LAN IP' $OntIp
     $Ipv6Optional = ((Ask 'Is IPv6 mandatory? y/n' 'y') -match '^[nN]')
@@ -994,6 +1004,13 @@ $run = [pscustomobject][ordered]@{
 $dir = Join-Path $OutDir ("{0}_{1}" -f ($DeviceName -replace '[^A-Za-z0-9]+', '-'), $runId)
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($l in @('Microsoft-Windows-Dhcp-Client/Operational', 'Microsoft-Windows-Dhcpv6-Client/Operational')) { try { & wevtutil sl $l /e:true 2>$null | Out-Null } catch { } }
+$pcap = $null
+if ($doPcap) {
+    $ad = @{}; foreach ($m in $MEDIA) { if ($script:Med.ContainsKey($m)) { $ad[$m] = @{ guid = $script:Med[$m].guid; Name = $script:Med[$m].name } } }
+    $pcap = Start-PacketCapture $ad $dir $SnapLen
+    if ($pcap -and -not $pcap.Ok) { Stop-PacketCapture $pcap; $pcap = $null; Say 'Wireshark dumpcap could not open the adapters (Npcap missing / not admin?) - no packet capture' 'Yellow' }
+    elseif (-not $pcap) { Say 'Wireshark not found - no packet capture' 'Yellow' }
+}
 
 Say ''
 Say "=== Test Case 4 · $runId · $Iterations boot-up(s) ===" 'Cyan'
@@ -1001,6 +1018,7 @@ Say "ONT    : $OntIp $OntModel $OntFirmware · no ONT login (power by the PDU sc
 Say "T0     : $($run.t0Method)"
 Say "Config : $($run.configText)"
 Say "Output : $dir"
+if ($pcap) { Say "Pcap   : Wireshark on $(@($pcap.Media.Keys | ForEach-Object { $MNAME[$_] }) -join ' + ') -> $($pcap.Dir)" 'DarkCyan' }
 Say 'Now start / keep running your PDU power script. Ctrl+C stops – results so far are kept.' 'DarkGray'
 
 $its = New-Object Collections.ArrayList
@@ -1060,6 +1078,7 @@ try {
     Say "ERROR: $($_.Exception.Message)" 'Red'
 } finally {
     Close-Pool
+    if ($pcap) { Stop-PacketCapture $pcap }
     if (-not $run.stoppedReason) { $run.stoppedReason = 'Stopped by user (Ctrl+C)' }
     $run.endedAt = NowMs
     $run.iterations = @($its)
@@ -1067,6 +1086,8 @@ try {
     $logText = "# Lower-layer events – $runId – $($run.deviceName)`r`n# Logs: $($LOWER_LOGS -join ', ')`r`n" + ($lines -join "`r`n") + "`r`n"
     $o = Save-Outputs $run $dir $logText
     Remove-Item (Join-Path $dir 'progress.csv') -ErrorAction SilentlyContinue
+    $pa = $null
+    if ($pcap -and $its.Count) { Say ''; Say "Wireshark capture saved: $(PcapSummaryText $pcap)" 'DarkCyan'; $pa = Invoke-PcapAnalysis $dir }
     Say ''
     $okN = @($its | Where-Object { $_.passed }).Count
     Say "=== Result: $($its.Count) boot-ups · $okN all-media PASS · $($its.Count - $okN) with failures ===" $(Ternary ($its.Count -eq $okN) 'Green' 'Yellow')
@@ -1076,5 +1097,7 @@ try {
         Say "  $($MNAME[$m]): $($parts -join ' · ')"
     }
     Say "  Files: $($o.base).csv / .html$(if ($o.pdf) { ' / .pdf' }) / .log" 'Green'
+    if ($pa) { Say "  Packet root cause: $($pa.Html)" 'Green' }
     if ($o.pdf -and [Environment]::UserInteractive) { try { Invoke-Item $o.pdf } catch { } }
+    if ($pa -and [Environment]::UserInteractive) { try { Invoke-Item $pa.Html } catch { } }
 }

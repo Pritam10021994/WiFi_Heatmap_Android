@@ -64,7 +64,8 @@ param(
     [string]$Adapter = '',                 # Wi-Fi adapter name, auto-detected when empty
     [string]$OutDir = '',
     # ---------------- extras
-    [switch]$Capture,                      # packet capture with pktmon → .pcapng
+    [switch]$Capture,                      # packet capture: Wireshark dumpcap (pktmon when Wireshark is missing) + packet root cause
+    [int]$SnapLen = 1024,                  # bytes kept per packet (0 = full packets)
     [switch]$NoWlanReport,
     [switch]$NoPdf,
     [string]$Browser = '',                 # Edge / Chrome path for the PDF (auto)
@@ -74,9 +75,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Pcap_Tools.ps1')
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $INV = [Globalization.CultureInfo]::InvariantCulture
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'   # 1.1.0: Wireshark capture + packet root cause (PCAP_RootCause.ps1)
 $IsWin = ($env:OS -eq 'Windows_NT')
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'results' }
 
@@ -916,7 +918,8 @@ if ($PSBoundParameters.Count -eq 0 -and [Environment]::UserInteractive) {
     $Cfg.pingIpVersion = (Ask 'IP version AUTO/IPV4/IPV6' $Cfg.pingIpVersion).ToUpper()
     $OntModel = Ask 'ONT model' $OntModel; $OntFirmware = Ask 'ONT firmware' $OntFirmware; $OntSerial = Ask 'ONT serial (optional)' $OntSerial
     $Tester = Ask 'Tester' $Tester
-    $Capture = ((Ask 'Packet capture (.pcapng) y/n' 'n') -match '^[yY]')
+    if (Find-Wireshark) { $Capture = ((Ask 'Wireshark packet capture + packet root cause y/n' 'y') -match '^[yY]') }
+    else { Say '  (Wireshark not installed: install it with Npcap for packet root cause - pktmon can still capture)' 'DarkGray'; $Capture = ((Ask 'Packet capture with pktmon (.pcapng) y/n' 'n') -match '^[yY]') }
 }
 
 $script:Nic = Find-WifiAdapter
@@ -960,8 +963,13 @@ Say "Output : $dir"
 Say 'Agenda : OFF → hold → ON → auto-connect → IPv4/IPv6 → wait → ping v4 → gap → ping v6 → repeat   (Ctrl+C = stop, results are kept)' 'DarkGray'
 Say ''
 
-$etl = Join-Path $dir 'capture.etl'; $capturing = $false
+$etl = Join-Path $dir 'capture.etl'; $capturing = $false; $pcap = $null
 if ($Capture) {
+    $pcap = Start-PacketCapture @{ WIFI = $script:Nic } $dir $SnapLen
+    if ($pcap -and $pcap.Ok) { Say "Wireshark capture ON ($($script:Nic.Name)) -> $($pcap.Dir) (keeps running across Wi-Fi OFF/ON)" 'DarkCyan' }
+    elseif ($pcap) { Stop-PacketCapture $pcap; $pcap = $null; Say 'Wireshark dumpcap could not open the Wi-Fi adapter (Npcap missing / not admin?) - falling back to pktmon' 'Yellow' }
+}
+if ($Capture -and -not $pcap) {
     try { & pktmon filter remove 2>$null | Out-Null; & pktmon start --capture --pkt-size 0 --file-size 1024 --file-name "$etl" 2>&1 | Out-Null; $capturing = ($LASTEXITCODE -eq 0); if ($capturing) { Say 'Packet capture ON (pktmon)' 'DarkCyan' } else { Say 'pktmon could not start – capture skipped (Windows 10 2004+ needed)' 'Yellow' } }
     catch { Say 'pktmon not available – capture skipped' 'Yellow' }
 }
@@ -1004,9 +1012,12 @@ try {
     if ($capturing) {
         try { & pktmon stop 2>&1 | Out-Null; & pktmon etl2pcap "$etl" --out (Join-Path $dir 'capture.pcapng') 2>&1 | Out-Null; Remove-Item $etl -ErrorAction SilentlyContinue; Say 'Packet capture saved: capture.pcapng (open in Wireshark)' 'DarkCyan' } catch { }
     }
+    if ($pcap) { Stop-PacketCapture $pcap; Say "Wireshark capture saved: $(PcapSummaryText $pcap)" 'DarkCyan' }
     $lines = @(Get-LowerEvents ($run.startedAt - 1000) (NowMs) | ForEach-Object { $_.line })
     $logText = "# Lower-layer events – $runId – $($run.deviceName)`r`n# Logs: $($LOWER_LOGS -join ', ')`r`n" + ($lines -join "`r`n") + "`r`n"
     $o = Save-Outputs $run $dir $logText
+    $pa = $null
+    if (($pcap -or $capturing) -and @($run.iterations | Where-Object { -not $_.passed }).Count) { Say ''; $pa = Invoke-PcapAnalysis $dir }
     if (-not $NoWlanReport) {
         try { & netsh wlan show wlanreport 2>&1 | Out-Null; $wr = "$env:ProgramData\Microsoft\Windows\WlanReport\wlan-report-latest.html"; if (Test-Path $wr) { Copy-Item $wr (Join-Path $dir 'wlan-report.html') } } catch { }
     }
@@ -1017,9 +1028,11 @@ try {
     Say "  IPv4 address $(RatioText $ev.ipv4)   ·   IPv4 ping $(RatioText $ev.ping4)"
     Say "  IPv6 address $(RatioText $ev.ipv6)   ·   IPv6 ping $(RatioText $ev.ping6)"
     Say "  Files: $($o.base).csv / .html$(if ($o.pdf) { ' / .pdf' }) / .log" 'Green'
+    if ($pa) { Say "  Packet root cause: $($pa.Html)" 'Green' }
     if ($ScriptUrl) {
         try { $r = Sync-Sheet $run $o.pdf $logText; Say "  Google Sheet: $(if ($r.ok) { 'synced' } else { "failed – $($r.message)" })" $(Ternary $r.ok 'Green' 'Red') }
         catch { Say "  Google Sheet sync failed: $($_.Exception.Message)" 'Red' }
     }
     if ($o.pdf -and [Environment]::UserInteractive) { try { Invoke-Item $o.pdf } catch { } }
+    if ($pa -and [Environment]::UserInteractive) { try { Invoke-Item $pa.Html } catch { } }
 }

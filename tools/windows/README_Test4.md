@@ -1,6 +1,6 @@
 # Test Case 4 – ONT boot-up cycle (Windows laptop)
 
-**Script version: 1.3.0** (shown in the window title line, the PDF and the HTML report).
+**Script version: 1.4.0** (shown in the window title line, the PDF and the HTML report). Optional Wireshark capture + packet root cause: see README_PCAP.md.
 
 `Run_Test4.bat` → `ONT_Bootup_Test.ps1`. **The script never switches the ONT power.** Your PDU / APC power
 script does the power cycles shown in the flow chart. This script only watches the laptop side and measures
